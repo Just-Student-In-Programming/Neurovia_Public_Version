@@ -378,3 +378,24 @@ def test_concurrent_muted_access_checks_preserve_every_rejection_counter(tmp_pat
             (992,),
         ).fetchone()[0]
     assert rejected == 48
+
+
+def test_first_seen_registration_is_atomic_under_concurrency(tmp_path):
+    store = make_store(tmp_path)
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        results = list(executor.map(
+            lambda _: store.register_user_if_new(
+                7654321,
+                username="new_user",
+                first_name="New",
+                last_name="User",
+            ),
+            range(48),
+        ))
+
+    assert sum(results) == 1
+    summary = store.get_user_summary(7654321)
+    assert summary["username"] == "new_user"
+    assert summary["first_name"] == "New"
+    assert summary["last_name"] == "User"

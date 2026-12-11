@@ -1,4 +1,4 @@
-"""Coordinates per-user request admission, violation escalation and admin alerts."""
+"""Координирует допуск запросов, эскалацию нарушений и уведомления администраторов."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def _prune_timed_cache(
     *,
     ttl: float,
 ) -> None:
-    """Evict expired oldest entries and keep cache maintenance proportional to evictions."""
+    """Удаляет просроченные записи с начала очереди без полного обхода кэша."""
     while cache:
         _key, saved_at = next(iter(cache.items()))
         if now - saved_at < ttl:
@@ -78,7 +78,7 @@ def _format_delay(seconds: float) -> str:
 
 
 def _remaining_mute_time(mute_until: str, *, now: datetime | None = None):
-    """Return the local expiry timestamp and the actual remaining mute duration."""
+    """Возвращает локальное время окончания мута и фактическое оставшееся время."""
     until = datetime.fromisoformat(mute_until).astimezone(config.BOT_TZ)
     current = (now or datetime.now(config.BOT_TZ)).astimezone(config.BOT_TZ)
     remaining = (until - current).total_seconds()
@@ -87,7 +87,7 @@ def _remaining_mute_time(mute_until: str, *, now: datetime | None = None):
 
 
 class ModerationCoordinator:
-    """Apply persisted moderation before handlers and aggregate every rejection."""
+    """Применяет сохранённые ограничения до обработчиков и учитывает каждый отказ."""
 
     def __init__(self, bot, repository) -> None:
         self.bot = bot
@@ -98,7 +98,7 @@ class ModerationCoordinator:
         self._last_rejection_notice_at: OrderedDict[tuple[int, str], float] = OrderedDict()
 
     def admit_update(self, update, request_guard) -> bool:
-        """Run once at the outer handler boundary for messages and callbacks."""
+        """Выполняется один раз на внешней границе обработки сообщений и callback."""
         is_callback = isinstance(update, types.CallbackQuery)
         is_message = isinstance(update, types.Message)
         if not is_callback and not is_message:
@@ -145,8 +145,19 @@ class ModerationCoordinator:
                 type(update).__name__,
             )
             return True
-        # Administrators receive the same threshold warnings, but all
-        # category/action rejections and automatic mutes are bypassed.
+        is_new_user = False
+        try:
+            is_new_user = self.repository.register_user_if_new(
+                actor_id,
+                username=getattr(actor, "username", None),
+                first_name=getattr(actor, "first_name", None),
+                last_name=getattr(actor, "last_name", None),
+            )
+        except Exception:
+            logger.exception("moderation.first_seen_registration_failed | user_id=%s", actor_id)
+
+        # Администраторы получают те же предупреждения о порогах, но обходят отказы
+        # по категориям и действиям, а также автоматические муты.
         if actor_id in config.ADMIN_IDS:
             total_decision = request_guard.try_acquire_total(
                 actor_id,
@@ -207,7 +218,7 @@ class ModerationCoordinator:
                             result["count_60s"], action_limit,
                         )
             except Exception:
-                # Monitoring must not prevent an administrator from using the bot.
+                # Сбой мониторинга не должен мешать администратору пользоваться ботом.
                 logger.exception("moderation.admin_activity_record_failed | user_id=%s", actor_id)
             return True
 
@@ -231,9 +242,9 @@ class ModerationCoordinator:
                     logger.debug("Не удалось закрыть callback заблокированного пользователя.", exc_info=True)
             return False
 
-        # SQLite is the single authoritative shared counter for regular users.
-        # RequestGuard's total counter is reserved for administrators, who bypass
-        # persisted sanctions but still receive threshold warnings.
+        # SQLite — единственный общий источник счётчиков для обычных пользователей.
+        # Общий счётчик RequestGuard используется для администраторов: они обходят
+        # сохранённые санкции, но продолжают получать предупреждения о порогах.
         total_decision = None
 
         username = getattr(actor, "username", None)
@@ -260,8 +271,8 @@ class ModerationCoordinator:
                 self._notify_admins(actor_id, attempt)
             return False
         if attempt_status == "muted":
-            # An already-active long mute suppresses all further notices and
-            # sanctions. Callback queries are closed without user-facing text.
+            # Уже действующий длительный мут подавляет повторные уведомления и санкции.
+            # Callback-запросы закрываются без дополнительного сообщения пользователю.
             if is_callback:
                 try:
                     self.bot.answer_callback_query(update.id)
@@ -286,9 +297,8 @@ class ModerationCoordinator:
 
         action = self._classify_action(update, is_callback=is_callback)
 
-        # Content-category budgets are persistent and keyed only by Telegram
-        # user ID. Commands use their dedicated action budget instead of
-        # consuming the plain-text bucket as well.
+        # Бюджеты категорий контента сохраняются в SQLite и привязаны только к Telegram ID.
+        # Команды используют отдельный бюджет действий и не расходуют лимит обычного текста.
         category_policy = {
             "text": (5, 5),
             "photo": (3, 3),
@@ -334,23 +344,74 @@ class ModerationCoordinator:
 
         if is_callback:
             if action is not None:
-                return self._admit_action(
+                allowed = self._admit_action(
                     actor_id, chat_id, action, username, first_name, last_name,
                     suppress_warning=category_warning_sent,
                 )
+                if allowed and is_new_user:
+                    self._notify_new_user(actor, chat)
+                return allowed
+            if is_new_user:
+                self._notify_new_user(actor, chat)
             return True
 
         if action is not None:
-            return self._admit_action(
+            allowed = self._admit_action(
                 actor_id, chat_id, action, username, first_name, last_name,
                 suppress_warning=category_warning_sent,
             )
+            if allowed and is_new_user:
+                self._notify_new_user(actor, chat)
+            return allowed
+        if is_new_user:
+            self._notify_new_user(actor, chat)
         return True
+
+    def _notify_new_user(self, actor, chat) -> None:
+        """Отправляет одно экранированное уведомление о первом появлении пользователя."""
+        if not config.ADMIN_CHAT_ID:
+            return
+        user_id = getattr(actor, "id", 0)
+        name = " ".join(
+            value for value in (
+                getattr(actor, "first_name", None),
+                getattr(actor, "last_name", None),
+            ) if isinstance(value, str) and value.strip()
+        ) or "Без имени"
+        username = getattr(actor, "username", None)
+        username_text = f"@{username}" if username else "не указан"
+        chat_type = getattr(chat, "type", "unknown")
+        chat_title = html.escape(str(getattr(chat, "title", None) or chat_type))
+        source = (
+            f"Группа: {chat_title} (ID <code>{getattr(chat, 'id', 0)}</code>)"
+            if chat_type in {"group", "supergroup"}
+            else "Личный чат"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            types.InlineKeyboardButton("👤 Карточка", callback_data=f"nvadmin:user:{user_id}"),
+            types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"nvmod:block:{user_id}"),
+        )
+        try:
+            self.bot.send_message(
+                config.ADMIN_CHAT_ID,
+                (
+                    "🆕 <b>Новый пользователь Neurovia</b>\n"
+                    f"Имя: {html.escape(name)}\n"
+                    f"Username: {html.escape(username_text)}\n"
+                    f"ID: <code>{user_id}</code>\n"
+                    f"Источник: {source}"
+                ),
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except Exception:
+            logger.exception("moderation.new_user_notification_failed | user_id=%s", user_id)
 
     @staticmethod
     def _classify_action(update, *, is_callback: bool) -> tuple[str, int] | None:
-        # Only command/menu entry points count as music actions. Inner music
-        # callbacks are not part of this counter.
+        # Музыкальными действиями считаются только входы через команды и меню.
+        # Внутренние callback музыкального сценария в этот счётчик не входят.
         if is_callback:
             return None
 
@@ -457,16 +518,16 @@ class ModerationCoordinator:
 
     def _claim_warning_slot(self, user_id: int, category: str) -> bool:
         now = monotonic()
-        # Every category owns an independent one-minute warning cooldown.
+        # Для предупреждений каждой категории действует отдельный минутный интервал.
         key = (user_id, category)
         trace_id = trace_id_var.get()
         event_key = (user_id, trace_id) if trace_id != "-" else None
         with self._warning_lock:
             _prune_timed_cache(self._last_warning_at, now, ttl=120)
             _prune_timed_cache(self._warning_events, now, ttl=120)
-            # Distinct counters can warn during one update. Deduplicate by the
-            # request context, not by wall-clock time, so separate updates are
-            # still eligible for their own category warnings.
+            # За один апдейт могут сработать разные счётчики. Объединяем повторные
+            # предупреждения по контексту запроса, а не по времени: отдельные апдейты
+            # сохраняют право на собственные предупреждения категорий.
             if event_key is not None and event_key in self._warning_events:
                 return False
             previous = self._last_warning_at.get(key)
@@ -484,7 +545,7 @@ class ModerationCoordinator:
     def handle_limit_warning(
         self, user_id: int, category: str, count: int, limit: int, chat_id: int | None
     ) -> None:
-        """Send at most one consistent category/overall warning per minute."""
+        """Отправляет не более одного согласованного предупреждения за минуту."""
         if not self._claim_warning_slot(user_id, category):
             return
 
@@ -532,7 +593,7 @@ class ModerationCoordinator:
         )
 
     def _claim_rejection_notice_slot(self, user_id: int, category: str) -> bool:
-        """Send at most one refusal notice per user/category rolling minute."""
+        """Отправляет не более одного уведомления об отказе на категорию за минуту."""
         now = monotonic()
         key = (user_id, category)
         with self._warning_lock:
@@ -546,7 +607,7 @@ class ModerationCoordinator:
         return True
 
     def handle_rejection(self, user_id, decision, content_length) -> bool:
-        """Send a consistent refusal without creating a moderation strike."""
+        """Отказывает в запросе без регистрации нарушения модерации."""
         mark_request_rejected()
         if not _valid_user_id(user_id):
             logger.warning(
@@ -573,15 +634,15 @@ class ModerationCoordinator:
         if reason in {"active_mute", "activity_store_unavailable"}:
             return True
         if reason == "request_too_frequent":
-            # This is a short anti-burst guard, not an exhausted RPM quota.
-            # Reject silently instead of rendering a misleading "limit: 0" notice.
+            # Это короткая защита от всплеска запросов, а не исчерпанная RPM-квота.
+            # Отклоняем запрос без уведомления, чтобы не показывать вводящее в заблуждение «лимит: 0».
             return True
         if reason in {"rate_limit", "action_rate_limit", "category_cooldown", "global_rate_limit"}:
             if not self._claim_rejection_notice_slot(user_id, category):
                 return True
 
-        # Administrators receive normal RequestGuard limit notices, but their
-        # rejections never enter persisted moderation or automatic sanctions.
+        # Администраторы получают обычные уведомления RequestGuard о лимитах,
+        # но их отказы не попадают в постоянную модерацию и не вызывают санкций.
         if user_id in config.ADMIN_IDS:
             self._send_first_warning(
                 getattr(decision, "chat_id", None) or user_id,
@@ -600,8 +661,8 @@ class ModerationCoordinator:
             )
             return True
         if reason == "global_rate_limit":
-            # The shared overall limiter is not a moderation violation and
-            # must never create an episode or a mute.
+            # Срабатывание общего лимитера не является нарушением модерации
+            # и не должно создавать эпизод или мут.
             self._send_first_warning(
                 getattr(decision, "chat_id", None) or user_id,
                 decision,
@@ -609,8 +670,8 @@ class ModerationCoordinator:
             )
             return True
 
-        # RequestGuard rejections are not moderation strikes. The only
-        # automatic five-minute restriction is the shared SQLite 11th update.
+        # Отказы RequestGuard не считаются нарушениями модерации. Единственное
+        # автоматическое ограничение на пять минут — общий одиннадцатый апдейт в SQLite.
         self._send_first_warning(
             getattr(decision, "chat_id", None) or user_id,
             decision,

@@ -1,7 +1,9 @@
+"""Telegram text-message routing and AI/music request admission."""
+
 import logging
 
 from core.request_context import set_session_id
-from handlers.common import log_incoming, process_ai_message
+from handlers.common import get_message_actor_id, log_incoming, process_ai_message
 from handlers.keyboards import SYSTEM_REPLY_BUTTONS
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,7 @@ def register_message_handlers(
     cancel_music_search=None,
     request_guard=None,
 ) -> None:
+    """Register the text-message handler and route accepted requests."""
     @bot.message_handler(content_types=["text"])
     def handle_text(message):
         chat_id = message.chat.id
@@ -29,11 +32,11 @@ def register_message_handlers(
             user_logger.info(log_incoming(message, "текст"))
 
         user = getattr(message, "from_user", None)
-        actor_id = getattr(user, "id", None)
+        actor_id = get_message_actor_id(message)
         actor_name = (
             getattr(user, "first_name", None)
             or getattr(user, "username", None)
-        )
+        ) if actor_id is not None else None
         actor_scope_id = (
             actor_id
             if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0

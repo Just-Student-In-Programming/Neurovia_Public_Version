@@ -1089,6 +1089,11 @@ def test_lrclib_no_match_logs_a_specific_reason(monkeypatch, caplog):
 
     service = LyricsService()
     monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {"candidates": []},
+    )
     with caplog.at_level(logging.INFO, logger="services.lyrics_service"):
         assert service.find_lyrics_record("Nightcall Kavinsky", require_lyrics=True) is None
 
@@ -1178,6 +1183,51 @@ def test_lrclib_lyric_match_tolerates_russian_inflection():
     assert lyrics_module._find_contiguous_lyric_match(
         query_words, lyric_words
     ) is not None
+
+def test_explicit_artist_track_query_is_split_without_groq(monkeypatch):
+    def unexpected_groq_call(*_args, **_kwargs):
+        raise AssertionError("Explicit artist/title syntax must bypass Groq")
+
+    monkeypatch.setattr(
+        lyrics_module,
+        "chat_completion",
+        unexpected_groq_call,
+    )
+    service = LyricsService(client=object())
+
+    assert service._parse_song_query("КлоуКома - Секс по-питерски") == {
+        "track_name": "Секс по-питерски",
+        "artist_name": "КлоуКома",
+        "lyric_fragment": None,
+    }
+    assert service._parse_song_query("cornerprod — Change") == {
+        "track_name": "Change",
+        "artist_name": "cornerprod",
+        "lyric_fragment": None,
+    }
+
+
+def test_explicit_artist_track_parser_preserves_hyphens_inside_title():
+    service = LyricsService()
+
+    assert service._parse_song_query(
+        "Artist Name - Track-Name (Live)"
+    ) == {
+        "track_name": "Track-Name (Live)",
+        "artist_name": "Artist Name",
+        "lyric_fragment": None,
+    }
+
+
+def test_unspaced_hyphen_is_not_treated_as_artist_track_separator():
+    service = LyricsService()
+
+    assert service._parse_song_query("Track-Name") == {
+        "track_name": "Track-Name",
+        "artist_name": None,
+        "lyric_fragment": None,
+    }
+
 
 def test_groq_empty_classification_falls_back_to_lyric_fragment(monkeypatch):
     monkeypatch.setattr(
@@ -1649,4 +1699,95 @@ def test_find_lyrics_record_closes_genius_sessions_used_for_title_fallback(monke
     assert len(sessions) >= 2
     for session in sessions:
         session.close.assert_called_once_with()
+
+def test_genius_title_fallback_matches_combined_title_and_artist(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "change cornerprod",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {
+            "candidates": [{
+                "artist": "cornerprod",
+                "title": "Change",
+                "url": "https://genius.com/cornerprod-change",
+            }]
+        },
+    )
+
+    song = SimpleNamespace(
+        lyrics="Verified lyrics for the underground track."
+    )
+    genius = SimpleNamespace(
+        search_song=Mock(return_value=song),
+        _session=Mock(),
+    )
+    monkeypatch.setattr(
+        lyrics_module.lyricsgenius,
+        "Genius",
+        lambda *_args, **_kwargs: genius,
+    )
+
+    found = service.find_lyrics_record(
+        "change cornerprod",
+        require_lyrics=True,
+    )
+
+    assert found is not None
+    assert found["provider"] == "GENIUS"
+    assert found["trackName"] == "Change"
+    assert found["artistName"] == "cornerprod"
+    assert found["plainLyrics"] == song.lyrics
+    genius.search_song.assert_called_once_with("Change", "cornerprod")
+    genius._session.close.assert_called_once_with()
+
+
+def test_genius_title_fallback_rejects_artist_only_token_match(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "change cornerprod",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {
+            "candidates": [{
+                "artist": "Taylor Swift",
+                "title": "Change",
+                "url": "https://genius.com/taylor-swift-change",
+            }]
+        },
+    )
+
+    with caplog.at_level(logging.INFO, logger="services.lyrics_service"):
+        found = service.find_lyrics_record(
+            "change cornerprod",
+            require_lyrics=True,
+        )
+
+    assert found is None
+    assert "reason=genius_candidates_rejected" in caplog.text
+    assert "genius_candidates=1" in caplog.text
 

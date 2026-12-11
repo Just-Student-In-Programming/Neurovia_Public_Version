@@ -1,4 +1,4 @@
-"""Persistent per-user moderation state and aggregated violation history."""
+"""Хранит состояние модерации пользователей и сводную историю нарушений."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from storage.sqlite_connection import connect_database
 
 
 class SQLiteModerationStore:
-    """Thread-safe SQLite store for blocks, temporary mutes and violation episodes."""
+    """Потокобезопасное SQLite-хранилище блокировок, временных мутов и эпизодов нарушений."""
 
     MUTE_SECONDS = 5 * 60
     SHORT_MUTE_SECONDS = 60
@@ -264,6 +264,28 @@ class SQLiteModerationStore:
             ).fetchone()
         return row
 
+    def register_user_if_new(
+        self,
+        user_id: int,
+        *,
+        username: str | None = None,
+        first_name: str | None = None,
+        last_name: str | None = None,
+    ) -> bool:
+        """Атомарно создаёт профиль модерации и сообщает, что пользователь появился впервые."""
+        self._validate_user_id(user_id)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            exists = connection.execute(
+                "SELECT 1 FROM moderation_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            self._ensure_user(
+                connection, user_id, username, first_name=first_name,
+                last_name=last_name, update_profile=True,
+            )
+            return exists is None
+
     def check_access(
         self,
         user_id: int,
@@ -274,7 +296,7 @@ class SQLiteModerationStore:
         first_name: str | None = None,
         last_name: str | None = None,
     ) -> dict[str, Any]:
-        """Check persistent block/mute state; optionally aggregate muted attempts."""
+        """Проверяет постоянную блокировку и мут; при необходимости учитывает попытки во время мута."""
         self._validate_user_id(user_id)
         current = self._now(now)
         timestamp = current.isoformat(timespec="microseconds")
@@ -320,7 +342,7 @@ class SQLiteModerationStore:
         activity_action: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Persist one incoming update and enforce the shared 8-warning/11-ban limit."""
+        """Сохраняет входящий апдейт и применяет общие пороги: предупреждения и ограничение после одиннадцатого апдейта."""
         self._validate_user_id(user_id)
         current = self._now(now)
         stamp = current.isoformat(timespec="microseconds")
@@ -478,7 +500,7 @@ class SQLiteModerationStore:
         username: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Record a rejected request for diagnostics without creating sanctions."""
+        """Записывает отклонённый запрос для диагностики без применения санкций."""
         self._validate_user_id(user_id)
         if not isinstance(category, str) or not category.strip():
             raise ValueError("category must be non-empty")
@@ -597,7 +619,7 @@ class SQLiteModerationStore:
         enforce_mute: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Record a rolling per-user action/category budget and optional mute tier."""
+        """Учитывает скользящий бюджет действий и категорий пользователя и при необходимости применяет уровень мута."""
         self._validate_user_id(user_id)
         if not action or not isinstance(action, str):
             raise ValueError("action must be non-empty")
@@ -786,7 +808,7 @@ class SQLiteModerationStore:
 
 
     def list_recent_users(self, *, limit: int = 20, offset: int = 0, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Return recently active users, prioritizing moderation violations."""
+        """Возвращает недавно активных пользователей, сначала показывая случаи с нарушениями модерации."""
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
@@ -852,7 +874,7 @@ class SQLiteModerationStore:
             ).fetchone()[0])
 
     def list_blocked_users(self, *, limit: int = 10, offset: int = 0) -> list[dict[str, Any]]:
-        """Return permanently blocked users ordered by most recent block."""
+        """Возвращает постоянно заблокированных пользователей, начиная с недавно заблокированных."""
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:

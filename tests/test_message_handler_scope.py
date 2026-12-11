@@ -63,6 +63,43 @@ def test_anonymous_text_cancel_is_limited_to_anonymous_scope():
 
 
 
+def test_anonymous_group_sender_is_not_routed_as_a_human_user(monkeypatch):
+    bot = FakeBot()
+    ai_service = SimpleNamespace(clear_session=Mock())
+    process_calls = []
+    refinement = Mock(return_value=False)
+    monkeypatch.setattr(
+        "handlers.message_handlers.process_ai_message",
+        lambda *args, **kwargs: process_calls.append((args, kwargs)),
+    )
+    register_message_handlers(
+        bot=bot,
+        ai_service=ai_service,
+        music_pending=ModeManager(),
+        execute_music_search=Mock(),
+        handle_music_refinement=refinement,
+    )
+
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=-100123),
+        from_user=SimpleNamespace(id=1087968824, username="GroupAnonymousBot"),
+        sender_chat=SimpleNamespace(id=-100123),
+        message_id=89,
+        date=None,
+        caption=None,
+        text="найди эту песню",
+    )
+    bot.handlers["text"](message)
+
+    refinement.assert_called_once_with(
+        -100123,
+        message.text,
+        actor_id=None,
+        on_admitted=refinement.call_args.kwargs["on_admitted"],
+    )
+    assert process_calls[0][1]["actor_id"] is None
+
+
 def test_registered_music_refinement_accepts_admission_callback_and_falls_through_to_ai(monkeypatch):
     bot = FakeBot()
     music_pending = ModeManager()

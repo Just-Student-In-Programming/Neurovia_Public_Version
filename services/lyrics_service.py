@@ -1,6 +1,6 @@
-"""Music identification through Genius and LRCLIB metadata providers.
+"""Идентифицирует песни через Genius и LRCLIB.
 
-LRCLIB lyric payloads are cached by track ID in the shared music search cache.
+Тексты LRCLIB кэшируются по ID трека в общем кэше музыкального поиска.
 """
 
 import hashlib
@@ -40,7 +40,7 @@ _LYRIC_IGNORED_WORDS = {
 
 
 def _significant_lyric_words(value: str) -> list[str]:
-    """Return normalized words useful for matching a remembered lyric clue."""
+    """Возвращает нормализованные значимые слова для сопоставления фрагмента текста."""
     return [
         word for word in _normalise(value).split()
         if len(word) > 2 and word not in _LYRIC_IGNORED_WORDS
@@ -51,7 +51,7 @@ def _find_contiguous_lyric_match(
     query_words: list[str],
     lyric_words: list[str],
 ) -> tuple[int, int] | None:
-    """Find an ordered phrase without skipping words inside the lyric text."""
+    """Находит фразу в исходном порядке, допуская только небольшие вставки между словами."""
     minimum_match_size = (
         len(query_words) - 1 if len(query_words) > 3 else len(query_words)
     )
@@ -73,8 +73,8 @@ def _find_contiguous_lyric_match(
             for expected in variant:
                 best_index = None
                 best_ratio = 0.0
-                # Allow a small inserted word or ASR artifact between heard
-                # words, but keep the phrase ordered and locally contiguous.
+                # Допускаем одно вставленное слово или ошибку распознавания между услышанными
+                # словами, сохраняя порядок и непрерывность фразы.
                 for index in range(cursor, min(len(lyric_words), cursor + 3)):
                     ratio = SequenceMatcher(
                         None, expected, lyric_words[index]
@@ -106,13 +106,13 @@ def _normalise(value: str) -> str:
 
 
 def _clean_genius_metadata(value: str) -> str:
-    """Remove Genius release/credit tags before querying LRCLIB metadata."""
+    """Удаляет служебные пометки Genius перед поиском метаданных в LRCLIB."""
     cleaned = str(value or "").strip()
-    # Square-bracketed fragments are almost always annotations, production
-    # credits, release tags, or version labels rather than the canonical name.
+    # Фрагменты в квадратных скобках обычно являются аннотациями, производственными
+    # пометками, тегами релиза или версиями, а не частью канонического названия.
     cleaned = re.sub(r"\s*\[[^\]]*\]", " ", cleaned)
-    # Keep meaningful parenthetical title text, but remove common credits and
-    # release/version annotations appended by Genius.
+    # Сохраняем значимые части названия в скобках, но удаляем типовые авторские
+    # пометки и обозначения релиза/версии, добавленные Genius.
     cleaned = re.sub(
         r"\s*\((?=[^)]*(?:feat(?:uring)?\.?|ft\.?|prod\.?|produced by|"
         r"remix|remaster(?:ed)?|official|version|edit|live|acoustic|instrumental))"
@@ -144,7 +144,7 @@ class LyricsService:
         self._result_cache_max_entries = 128
         self._result_cache_lock = threading.Lock()
         self._genius_semaphore = threading.BoundedSemaphore(3)
-        # LRCLIB has a separate single-request lane and shared backoff window.
+        # Для LRCLIB выделен отдельный последовательный канал и общий период ожидания после ошибки.
         self._lrclib_semaphore = threading.BoundedSemaphore(1)
         self._lrclib_rate_lock = threading.Lock()
         self._lrclib_next_request_at = 0.0
@@ -153,7 +153,7 @@ class LyricsService:
 
     @staticmethod
     def _close_genius_session(genius) -> None:
-        """Close the requests session owned by one short-lived Genius client."""
+        """Закрывает HTTP-сессию краткоживущего клиента Genius."""
         session = getattr(genius, "_session", None)
         close = getattr(session, "close", None)
         if callable(close):
@@ -164,7 +164,7 @@ class LyricsService:
 
     @staticmethod
     def _plain_lyrics(record: dict[str, Any]) -> str:
-        """Extract readable lyrics from an LRCLIB record."""
+        """Извлекает текст песни из записи LRCLIB."""
         plain = record.get("plainLyrics")
         if isinstance(plain, str) and plain.strip():
             return plain.strip()
@@ -183,7 +183,7 @@ class LyricsService:
         return "\n".join(lines)
 
     def _parse_song_query(self, query: str) -> dict[str, str | None]:
-        """Separate explicit title, artist and user-supplied lyric wording."""
+        """Разделяет название, исполнителя и фрагмент текста, указанные пользователем."""
         fallback = {
             "track_name": None,
             "artist_name": None,
@@ -191,7 +191,26 @@ class LyricsService:
         }
         raw = " ".join((query or "").split())
 
+        def explicit_artist_track() -> dict[str, str | None] | None:
+            match = re.fullmatch(r"(.+?)\s+[-—]\s+(.+)", raw)
+            if match is None:
+                return None
+            artist_name, track_name = (
+                part.strip() for part in match.groups()
+            )
+            if not artist_name or not track_name:
+                return None
+            return {
+                "track_name": track_name,
+                "artist_name": artist_name,
+                "lyric_fragment": None,
+            }
+
         def fallback_terms() -> dict[str, str | None]:
+            explicit = explicit_artist_track()
+            if explicit is not None:
+                return explicit
+
             terms = dict(fallback)
             raw_words = raw.split()
             looks_like_short_title = (
@@ -209,6 +228,13 @@ class LyricsService:
 
         if not raw:
             return fallback
+
+        # Пробелы вокруг дефиса или тире однозначно задают
+        # разделитель «исполнитель — название»; не расходуем запрос Groq на дополнительное определение.
+        explicit = explicit_artist_track()
+        if explicit is not None:
+            return explicit
+
         if not self.client:
             return fallback_terms()
 
@@ -259,11 +285,11 @@ class LyricsService:
             if any(result.values()):
                 return result
 
-            # A valid JSON response with three null fields is not a useful
-            # classification. Preserve the same heuristic fallback used when
-            # Groq is unavailable: long input is a lyric clue, short input is
-            # more likely a title/artist query. This ensures find_lyrics_record
-            # enters the same Genius discovery pipeline as music search.
+            # Корректный JSON с тремя пустыми полями не даёт полезной
+            # классификации. Сохраняем эвристический резервный вариант, используемый при
+            # недоступности Groq: длинный ввод считаем фрагментом песни, короткий —
+            # скорее запросом по названию или исполнителю. Так find_lyrics_record
+            # использует тот же сценарий поиска кандидатов Genius, что и музыкальный поиск.
             return fallback_terms()
         except Exception:
             logger.debug(
@@ -278,7 +304,7 @@ class LyricsService:
         *,
         cancel_event: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
-        """Search LRCLIB with bounded concurrency, pacing and provider backoff."""
+        """Ищет в LRCLIB с ограничением параллелизма, частоты запросов и паузой после ошибок."""
         if cancel_event is not None and cancel_event.is_set():
             return []
 
@@ -379,7 +405,7 @@ class LyricsService:
         require_lyrics: bool = False,
         genius_result: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Resolve a song, cache its provider payload, and return metadata plus lyrics."""
+        """Находит песню, кэширует ответ источника и возвращает метаданные с текстом."""
         if cancel_event is not None and cancel_event.is_set():
             return None
 
@@ -396,19 +422,25 @@ class LyricsService:
         records: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
         resolved_genius: dict[str, Any] | None = None
+        genius_candidates_count = 0
+        genius_candidates_rejected = 0
+        genius_candidates_without_lyrics = 0
 
         def verified_genius_record() -> dict[str, Any] | None:
             if not require_lyrics or not lyric_fragment or not resolved_genius:
                 return None
 
+            nonlocal genius_candidates_without_lyrics
+
             for candidate in resolved_genius.get("candidates", [])[:3]:
                 lyrics = candidate.get("_verified_lyrics")
+                if not isinstance(lyrics, str) or not lyrics.strip():
+                    genius_candidates_without_lyrics += 1
+                    continue
                 title = _clean_genius_metadata(candidate.get("title") or "")
                 artist = _clean_genius_metadata(candidate.get("artist") or "")
                 if (
-                    not isinstance(lyrics, str)
-                    or not lyrics.strip()
-                    or not title
+                    not title
                     or not artist
                     or not self._has_lyric_match(lyric_fragment, lyrics)
                 ):
@@ -453,11 +485,15 @@ class LyricsService:
             return None
 
         def genius_title_record() -> dict[str, Any] | None:
-            """Use Genius only as a verified fallback for an explicit track title."""
+            """Использует Genius как проверенный резервный источник для явно заданного названия."""
             if not require_lyrics or not track_name or not config.GENIUS_TOKEN:
                 return None
             if cancel_event is not None and cancel_event.is_set():
                 return None
+
+            nonlocal genius_candidates_count
+            nonlocal genius_candidates_rejected
+            nonlocal genius_candidates_without_lyrics
 
             genius = None
             try:
@@ -470,12 +506,16 @@ class LyricsService:
                     if isinstance(genius_result_for_title, dict)
                     else []
                 )
+                genius_candidates_count += len(candidates)
                 ranked_candidates: list[tuple[float, dict[str, str]]] = []
+                query_tokens = set(_significant_lyric_words(track_name))
                 for candidate in candidates[:10]:
                     title = _clean_genius_metadata(candidate.get("title") or "")
                     artist = _clean_genius_metadata(candidate.get("artist") or "")
                     if not title or not artist:
+                        genius_candidates_rejected += 1
                         continue
+
                     title_score = SequenceMatcher(
                         None, _normalise(track_name), _normalise(title)
                     ).ratio()
@@ -485,14 +525,51 @@ class LyricsService:
                         ).ratio()
                         if artist_name else 1.0
                     )
-                    if title_score < 0.80 or (
-                        artist_name and artist_score < 0.80
-                    ):
-                        continue
-                    score = (
-                        (title_score + artist_score) / 2
-                        if artist_name else title_score
-                    )
+
+                    if artist_name:
+                        if title_score < 0.80 or artist_score < 0.80:
+                            genius_candidates_rejected += 1
+                            continue
+                        score = (title_score + artist_score) / 2
+                    elif len(query_tokens) >= 2:
+                        title_tokens = set(_significant_lyric_words(title))
+                        artist_tokens = set(_significant_lyric_words(artist))
+                        combined_tokens = title_tokens | artist_tokens
+                        combined_score = max(
+                            SequenceMatcher(
+                                None,
+                                _normalise(track_name),
+                                _normalise(f"{title} {artist}"),
+                            ).ratio(),
+                            SequenceMatcher(
+                                None,
+                                _normalise(track_name),
+                                _normalise(f"{artist} {title}"),
+                            ).ratio(),
+                        )
+                        has_title_and_artist = bool(
+                            query_tokens & title_tokens
+                            and query_tokens & artist_tokens
+                        )
+                        all_tokens_present = query_tokens.issubset(
+                            combined_tokens
+                        )
+                        if title_score >= 0.80:
+                            score = title_score
+                        elif (
+                            has_title_and_artist
+                            and all_tokens_present
+                        ):
+                            score = max(0.85, combined_score)
+                        else:
+                            genius_candidates_rejected += 1
+                            continue
+                    else:
+                        if title_score < 0.80:
+                            genius_candidates_rejected += 1
+                            continue
+                        score = title_score
+
                     ranked_candidates.append((score, {
                         **candidate,
                         "title": title,
@@ -537,6 +614,7 @@ class LyricsService:
                 )
                 lyrics = getattr(song, "lyrics", "") if song else ""
                 if not isinstance(lyrics, str) or not lyrics.strip():
+                    genius_candidates_without_lyrics += 1
                     return None
 
                 source_url = str(candidate.get("url") or "").strip()
@@ -615,8 +693,8 @@ class LyricsService:
                 cancel_event=cancel_event,
             ))
 
-        # Genius is the lyric-clue discovery provider; LRCLIB then confirms
-        # the same candidate against its own transient lyric payload.
+        # Genius используется для поиска кандидата по фрагменту; затем LRCLIB
+        # подтверждает его по собственному временному текстовому ответу.
         if lyric_fragment and config.GENIUS_TOKEN:
             resolved_genius = (
                 genius_result
@@ -629,6 +707,9 @@ class LyricsService:
             )
             if cancel_event is not None and cancel_event.is_set():
                 return None
+            genius_candidates_count += len(
+                (resolved_genius or {}).get("candidates", [])
+            )
             for candidate in (resolved_genius or {}).get("candidates", [])[:3]:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
@@ -749,7 +830,11 @@ class LyricsService:
             genius_record = verified_genius_record() or genius_title_record()
             if genius_record is not None:
                 return genius_record
-            if not records:
+            if require_lyrics and genius_candidates_without_lyrics:
+                reason = "no_lyrics_available"
+            elif not records and genius_candidates_count:
+                reason = "genius_candidates_rejected"
+            elif not records:
                 reason = "no_search_results"
             elif require_lyrics and all(
                 not self._plain_lyrics(item) or item.get("instrumental")
@@ -761,9 +846,11 @@ class LyricsService:
             else:
                 reason = "metadata_below_confidence_threshold"
             logger.info(
-                "[LRCLIB][LOOKUP][NO_MATCH] reason=%s records=%s require_lyrics=%s "
+                "[LRCLIB][LOOKUP][NO_MATCH] reason=%s records=%s "
+                "genius_candidates=%s genius_rejected=%s require_lyrics=%s "
                 "track_query=%s artist_query=%s lyric_fragment=%s",
-                reason, len(records), require_lyrics,
+                reason, len(records), genius_candidates_count,
+                genius_candidates_rejected, require_lyrics,
                 bool(track_name), bool(artist_name), bool(lyric_fragment),
             )
             return None
@@ -833,7 +920,7 @@ class LyricsService:
         *,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any] | None:
-        """Return full provider lyrics by ID, preferring the TTL-backed shared cache."""
+        """Возвращает полный текст по ID, сначала проверяя общий кэш с ограниченным TTL."""
         identity = str(track_id or "").strip()
         if not identity or cancel_event is not None and cancel_event.is_set():
             return None
@@ -845,7 +932,7 @@ class LyricsService:
             except Exception:
                 logger.warning("Lyrics cache read failed.", exc_info=True)
 
-        # Genius IDs are Neurovia-local cache keys, never LRCLIB API IDs.
+        # ID Genius используются только как локальные ключи кэша Neurovia и не являются ID LRCLIB.
         if identity.startswith("g"):
             return None
 
@@ -959,10 +1046,10 @@ class LyricsService:
                 self._result_cache_size -= old_size
 
     def _extract_lyric_queries(self, raw_query: str) -> list[str]:
-        """Use the language model to isolate lyric fragments from casual speech."""
-        # Keep the complete user phrase for the fallback. The older clue
-        # cleaner removes conversational words, but without an AI response
-        # we must not guess which words are lyrics and which are filler.
+        """Выделяет фрагмент песни из разговорного запроса с помощью языковой модели."""
+        # Для резервного поиска сохраняем исходную фразу пользователя целиком. Старая очистка
+        # подсказки удаляет разговорные слова, но без ответа ИИ
+        # нельзя надёжно определить, какие слова относятся к песне, а какие — к формулировке.
         fallback = re.sub(r"[^\w\s]", " ", raw_query or "", flags=re.UNICODE)
         fallback = " ".join(fallback.split())
         if not self.client or not fallback:
@@ -1034,7 +1121,7 @@ class LyricsService:
             return [fallback] if fallback else []
 
     def _clean_query(self, query: str) -> str:
-        """Remove request wording but preserve every word inside the lyric clue."""
+        """Удаляет формулировку запроса, сохраняя слова самого фрагмента песни."""
         query = clean_music_clue(query)
         query = re.sub(r"[^\w\s]", " ", query, flags=re.UNICODE)
         return " ".join(query.split()[:20])
@@ -1101,7 +1188,7 @@ class LyricsService:
 
     @staticmethod
     def _has_lyric_match(query: str, lyrics: str) -> bool:
-        """Require a contiguous, ordered phrase with strong word coverage."""
+        """Требует непрерывного совпадения фразы в правильном порядке и достаточного покрытия слов."""
         ignored = {
             "это", "там", "как", "что", "или", "для", "мне", "меня",
             "тебя", "тебе", "его", "ее", "её", "она", "они", "все",
@@ -1118,7 +1205,7 @@ class LyricsService:
             if len(word) > 2 and word not in ignored
         ]
 
-        # A two-word clue is accepted only as an exact adjacent phrase.
+        # Подсказка из двух слов принимается только при точном совпадении соседней фразы.
         if len(query_words) == 2:
             return any(
                 lyric_words[index:index + 2] == query_words
@@ -1127,7 +1214,7 @@ class LyricsService:
         if len(query_words) < 3 or len(lyric_words) < 3:
             return False
 
-        # Longer clues may contain one extra spoken/artist word outside the lyric.
+        # В длинной подсказке допускается одно лишнее разговорное слово или имя исполнителя вне текста песни.
 
         required = len(query_words) if len(query_words) <= 3 else len(query_words) - 1
         query_variants = [query_words]
@@ -1166,7 +1253,7 @@ class LyricsService:
         return False
 
     def _ai_verify_lyrics(self, clues: list[str], lyrics: str) -> bool:
-        """Ask Groq whether the remembered wording occurs in the fetched lyrics."""
+        """Проверяет через Groq, встречается ли указанный фрагмент в полученном тексте песни."""
         if not self.client:
             return any(self._has_lyric_match(clue, lyrics) for clue in clues)
 
@@ -1206,7 +1293,7 @@ class LyricsService:
 
     @staticmethod
     def _candidate_lyric_excerpt(clues: list[str], lyrics: str, limit: int = 1100) -> str:
-        """Return a compact lyric excerpt around the strongest clue-word overlap."""
+        """Возвращает короткий фрагмент текста вокруг наиболее сильного совпадения."""
         words = _normalise(lyrics).split()
         clue_words = {
             word
@@ -1233,7 +1320,7 @@ class LyricsService:
         clues: list[str],
         candidates: list[tuple[int, dict[str, str], str]],
     ) -> set[int]:
-        """Verify uncertain Genius candidates in one compact model request."""
+        """Проверяет сомнительных кандидатов Genius одним компактным запросом к модели."""
         if not self.client or not candidates:
             return set()
 
@@ -1299,7 +1386,7 @@ class LyricsService:
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
     ) -> list[dict[str, str]]:
-        """Accept only candidates with a phrase-level match in their lyrics."""
+        """Принимает только кандидатов с совпадением фразы в тексте песни."""
         verified_scores: dict[int, int] = {}
         verified_lyrics: dict[int, str] = {}
         verified_clues: dict[int, list[str]] = {}
@@ -1504,9 +1591,9 @@ class LyricsService:
         Возвращает метаданные и список кандидатов. Не считает первый
         результат Genius автоматически правильным.
         """
-        # lyricsgenius uses synchronous HTTP calls. Cancellation is therefore
-        # cooperative: stop before starting and between provider operations;
-        # an in-flight request is bounded by the configured Genius timeout.
+        # lyricsgenius выполняет синхронные HTTP-запросы, поэтому отмена
+        # кооперативная: останавливаем работу до начала и между обращениями к источникам;
+        # уже выполняющийся запрос ограничен настроенным таймаутом Genius.
         if cancel_event is not None and cancel_event.is_set():
             return None
 
@@ -1528,9 +1615,9 @@ class LyricsService:
         if not clean_query:
             return None
 
-        # Bound the complete Genius lookup, including clue planning and
-        # candidate verification. In-flight HTTP requests retain their own
-        # six-second timeout; no new request starts after this deadline.
+        # Ограничиваем полную операцию поиска в Genius, включая подготовку подсказки
+        # и проверку кандидатов. Для активных HTTP-запросов сохраняется
+        # таймаут шесть секунд; после общего срока новые запросы не начинаются.
         deadline = time.monotonic() + LYRICS_SEARCH_TIMEOUT_SECONDS
         planned_queries = self._extract_lyric_queries(query)
         if (
@@ -1541,8 +1628,8 @@ class LyricsService:
         if not planned_queries:
             planned_queries = [clean_query]
 
-        # "Нет, Кишлак поёт" is an artist hint, not a lyric fragment.
-        # Strip the conversational rejection and search that artist's catalog.
+        # Фраза «Нет, Кишлак поёт» содержит подсказку об исполнителе, а не текст песни.
+        # Удаляем разговорное отрицание и ищем в каталоге этого исполнителя.
         raw_artist_query = re.sub(
             r"[^\w\s]",
             " ",
@@ -1560,9 +1647,9 @@ class LyricsService:
             if artist_hint_match
             else None
         )
-        # Short follow-ups may name an artist while previous lyric clues remain
-        # in context. Search the artist catalog exactly, but keep lyric matching
-        # active so a three-word lyric fragment is not mistaken for a title.
+        # В коротком уточнении может быть назван исполнитель, а предыдущие подсказки
+        # остаются в контексте. Ищем каталог исполнителя напрямую, сохраняя проверку текста
+        # чтобы не принять фрагмент из трёх слов за название песни.
         context_artist_hint = (
             clean_query
             if not artist_hint and context and 2 <= len(clean_query.split()) <= 3
@@ -1588,9 +1675,9 @@ class LyricsService:
                 for line in context.splitlines():
                     role, separator, content = line.partition(":")
                     if separator and role.strip().lower() == "user":
-                        # Keep previous lyric wording intact. The command
-                        # cleaner removes common words that can be meaningful
-                        # in a remembered line (for example, "буду твоим").
+                        # Сохраняем прежнюю формулировку фрагмента без изменений. Очистка команды
+                        # удаляет частые слова, которые могут быть важны
+                        # в запомненной строке (например, «буду твоим»).
                         clue = re.sub(
                             r"[^\w\s]",
                             " ",
@@ -1607,10 +1694,10 @@ class LyricsService:
             lyric_scores: dict[tuple[str, str], dict[str, Any]] = {}
             first_seen = 0
 
-            # Keep two independent clues at most. For a long phrase,
-            # make one additional tail query instead of three overlapping
-            # requests; this bounds Genius latency without discarding the
-            # original wording.
+            # Используем не более двух независимых подсказок. Для длинной фразы
+            # выполняем один дополнительный поиск по окончанию вместо трёх пересекающихся
+            # запросов: это ограничивает задержку Genius и не отбрасывает
+            # исходную формулировку.
             for clue in lyric_queries[-LYRIC_SEARCH_CLUE_LIMIT:]:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
@@ -1746,8 +1833,8 @@ class LyricsService:
 
             candidates = self._deduplicate(candidates)
 
-            # Search hits are not proof that a lyric fragment matches.
-            # Fetch candidate lyrics and verify distinctive words before showing.
+            # Наличие результата поиска ещё не доказывает совпадение фрагмента песни.
+            # Перед показом загружаем текст кандидата и проверяем характерные слова.
             if cancel_event is not None and cancel_event.is_set():
                 return None
 

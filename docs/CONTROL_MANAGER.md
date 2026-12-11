@@ -21,16 +21,16 @@ Control Manager — отдельный Telegram-процесс для управ
 4. Добавь параметры в общий файл `.env`:
 
 ```dotenv
-CONTROL_BOT_TOKEN=токен_управляющего_бота
-ADMIN_CHAT_ID=-1001234567890
-ADMIN_IDS=123456789,987654321
+CONTROL_BOT_TOKEN=<CONTROL_BOT_TOKEN>
+ADMIN_CHAT_ID=<TELEGRAM_GROUP_ID>
+ADMIN_IDS=<ADMIN_USER_ID_1>,<ADMIN_USER_ID_2>
 ```
 
 Параметры:
 
 - `CONTROL_BOT_TOKEN` — токен отдельного управляющего бота.
-- `ADMIN_CHAT_ID` — ID приватной группы управления.
-- `ADMIN_IDS` — разрешённые Telegram ID через запятую.
+- `ADMIN_CHAT_ID` — ID приватной группы управления. Для основного Neurovia отрицательный ID этой группы автоматически включает её в `SILENT_CHAT_IDS`.
+- `ADMIN_IDS` — разрешённые Telegram ID через запятую. В основном боте административные callback проходят отдельную проверку прав.
 - `ADMIN_ID` — совместимый старый параметр и ID владельца для команды `/wipe`; если задан, он должен входить в `ADMIN_IDS`.
 
 Необязательные параметры:

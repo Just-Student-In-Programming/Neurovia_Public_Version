@@ -1,4 +1,4 @@
-"""SQLite persistence for aggregate request and Groq runtime metrics."""
+"""Хранит в SQLite агрегированные метрики запросов и работы Groq."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from storage.sqlite_connection import connect_database
 
 
 class SQLiteRuntimeMetricsStore:
-    """Stores operational counters in normalized tables shared by bot processes."""
+    """Хранит эксплуатационные счётчики в нормализованных таблицах, общих для процессов бота."""
 
     _RATE_LIMIT_COLUMNS = {
         "x-ratelimit-limit-requests": "limit_requests",

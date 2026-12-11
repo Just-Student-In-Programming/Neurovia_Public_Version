@@ -1,4 +1,4 @@
-"""Transactional, persistent reservations for Groq model quotas."""
+"""Транзакционное хранение резервов квот моделей Groq в SQLite."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ QuotaSnapshot: TypeAlias = dict[str, dict[str, QuotaSnapshotValue]]
 
 
 class SQLiteGroqQuotaStore:
-    """Coordinate quota reservations across threads, restarts and bot processes."""
+    """Согласует резервирование квот между потоками, перезапусками и процессами бота."""
 
     def __init__(self, database_path: str | Path, *, timeout: float = 5.0) -> None:
         if timeout <= 0:
@@ -222,7 +222,7 @@ class SQLiteGroqQuotaStore:
         estimated_tokens: int = 0,
         audio_seconds: float = 0.0,
     ) -> str:
-        """Atomically check all applicable windows and reserve one provider call."""
+        """Атомарно проверяет все применимые окна и резервирует один вызов провайдера."""
         reservation_id = uuid4().hex
         minute_start = now - 60
         hour_start = now - 3600
@@ -500,7 +500,7 @@ class SQLiteGroqQuotaStore:
             connection.close()
 
     def claim_alert(self, alert_key: str, now: float, cooldown_seconds: float) -> bool:
-        """Atomically claim one alert window across threads, restarts and processes."""
+        """Атомарно резервирует окно уведомления между потоками, перезапусками и процессами."""
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -533,7 +533,7 @@ class SQLiteGroqQuotaStore:
             connection.close()
 
     def release_alert(self, alert_key: str, claimed_at: float) -> None:
-        """Release a failed delivery claim so a later quota event can retry it."""
+        """Освобождает резерв неудачной доставки, чтобы следующее событие квоты могло повторить отправку."""
         connection = self._connect()
         try:
             with connection:
@@ -549,7 +549,7 @@ class SQLiteGroqQuotaStore:
         models: dict[str, dict[str, int]],
         now: float,
     ) -> QuotaSnapshot:
-        """Return current local rolling-window and UTC-day usage by model."""
+        """Возвращает расход по моделям в текущих скользящих окнах и за день UTC."""
         minute_start = now - 60
         hour_start = now - 3600
         day_start = self._day_start(now)
@@ -602,7 +602,7 @@ class SQLiteGroqQuotaStore:
             connection.close()
 
     def mark_dispatched(self, reservation_id: str) -> int:
-        """Assign a monotonic per-model order immediately before provider dispatch."""
+        """Назначает монотонный порядок запросу модели непосредственно перед отправкой провайдеру."""
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -824,7 +824,7 @@ class SQLiteGroqQuotaStore:
 
 
 class GroqQuotaExceeded(RuntimeError):
-    """Raised before a provider call when a configured quota is exhausted."""
+    """Возникает до вызова провайдера, если настроенная квота исчерпана."""
 
     def __init__(
         self,

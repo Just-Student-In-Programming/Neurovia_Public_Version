@@ -2,6 +2,8 @@
 
 import time
 
+import config
+
 from core.maintenance import get_maintenance_state
 from presentation.telegram_delivery import safe_answer_callback_query
 from handlers.admin_handlers import register_admin_handlers
@@ -12,6 +14,25 @@ from handlers.popular_handlers import register_popular_handlers
 from handlers.user_handlers import register_user_handlers
 from services.mode_manager import ModeManager
 from services.artist_popular_service import ArtistPopularTracksService
+
+
+def _is_silent_chat(chat_id: int | None) -> bool:
+    """Проверяет, нужно ли игнорировать входящие апдейты из этого чата."""
+    return chat_id is not None and chat_id in config.SILENT_CHAT_IDS
+
+
+def _is_allowed_silent_callback(call) -> bool:
+    """Разрешает nvadmin:/nvmod: в Silent Chat; сами обработчики всё равно проверяют права."""
+    data = str(getattr(call, "data", "") or "")
+    return data.startswith(("nvadmin:", "nvmod:"))
+
+
+def _is_silent_chat_callback(call) -> bool:
+    """Проверяет, блокируется ли callback фильтром Silent Chat."""
+    message = getattr(call, "message", None)
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    return _is_silent_chat(chat_id) and not _is_allowed_silent_callback(call)
 
 
 def register_handlers(
@@ -28,32 +49,52 @@ def register_handlers(
     """Подключает музыкальные, мультимедийные и пользовательские обработчики."""
     music_pending = ModeManager(ttl_seconds=30 * 60)
 
-    def should_block_maintenance_message(message) -> bool:
-        return bool(get_maintenance_state()["enabled"])
+    def should_block_message(message) -> bool:
+        if get_maintenance_state()["enabled"]:
+            return True
+        return _is_silent_chat(
+            getattr(getattr(message, "chat", None), "id", None)
+        )
 
     @bot.message_handler(
-        func=should_block_maintenance_message,
+        func=should_block_message,
         content_types=[
             "text", "audio", "document", "photo", "sticker", "video", "voice",
-            "animation", "video_note", "contact", "location", "venue",
+            "animation", "video_note", "contact", "location", "venue", "poll",
+            "dice", "new_chat_members", "left_chat_member", "new_chat_title",
+            "new_chat_photo", "delete_chat_photo", "group_chat_created",
+            "supergroup_chat_created", "channel_chat_created", "migrate_to_chat_id",
+            "migrate_from_chat_id", "pinned_message", "web_app_data",
         ],
     )
-    def maintenance_message_gate(message):
-        bot.reply_to(
-            message,
-            "🛠 Ведутся плановые технические работы. Скоро вернёмся!",
-        )
+    def incoming_message_gate(message):
+        if get_maintenance_state()["enabled"]:
+            bot.reply_to(
+                message,
+                "🛠 Ведутся плановые технические работы. Скоро вернёмся!",
+            )
 
-    @bot.callback_query_handler(
-        func=lambda _call: bool(get_maintenance_state()["enabled"])
-    )
-    def maintenance_callback_gate(call):
-        safe_answer_callback_query(bot, 
-            call.id,
-            "🛠 Neurovia временно на техническом обслуживании.",
-        )
+    def should_block_callback(call) -> bool:
+        if get_maintenance_state()["enabled"]:
+            return True
+        return _is_silent_chat_callback(call)
 
-    # Register the global maintenance gate before feature-specific callbacks.
+    @bot.callback_query_handler(func=should_block_callback)
+    def incoming_callback_gate(call):
+        if get_maintenance_state()["enabled"]:
+            safe_answer_callback_query(
+                bot,
+                call.id,
+                "🛠 Neurovia временно на техническом обслуживании.",
+            )
+        else:
+            safe_answer_callback_query(
+                bot,
+                call.id,
+                "Действие недоступно в этом чате.",
+            )
+
+    # Регистрируем общий фильтр обслуживания и Silent Chat до функциональных обработчиков.
     register_admin_handlers(
         bot,
         groq_client=groq_client,
@@ -64,8 +105,8 @@ def register_handlers(
     shutdown_popular_search = None
 
     def cancel_popular_search(*, chat_id: int, actor_id: int | None = None) -> None:
-        # Music and user handlers share this deferred reference because
-        # Top-10 registration needs execute_music_search from music handlers.
+        # Музыкальные и пользовательские обработчики используют общую отложенную
+        # ссылку: регистрация Top-10 зависит от execute_music_search из музыкального модуля.
         if shutdown_popular_search is not None:
             shutdown_popular_search(chat_id=chat_id, actor_id=actor_id)
 
@@ -136,8 +177,8 @@ def register_handlers(
         shutdown_deadline = time.monotonic() + max(0.0, wait_timeout)
         popular_begin_error = None
         if shutdown:
-            # Invalidate Top-10 generations and stop accepting provider work
-            # before waiting for potentially long music downloads to finish.
+            # Сначала инвалидируем поколения Top-10 и прекращаем новые запросы к источникам,
+            # затем ожидаем завершения потенциально долгих загрузок музыки.
             try:
                 shutdown_popular_search(wait_timeout=0.0)
             except Exception as exc:
@@ -162,9 +203,9 @@ def register_handlers(
                 )
                 popular_workers_stopped = None
             else:
-                # Maintenance pauses new work but the application remains
-                # online. Invalidate existing Top-10 results without disabling
-                # the worker service permanently.
+                # Техническое обслуживание приостанавливает новые операции, но приложение
+                # остаётся запущенным. Инвалидируем текущие результаты Top-10,
+                # не отключая сервис фоновых задач навсегда.
                 shutdown_popular_search(cancel_all=True)
                 popular_workers_stopped = None
 

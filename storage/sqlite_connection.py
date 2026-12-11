@@ -1,4 +1,4 @@
-"""Shared SQLite connection policy for Neurovia stores."""
+"""Единая политика открытия соединений SQLite для хранилищ Neurovia."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def connect_database(
     isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED",
     row_factory: Any = None,
 ) -> sqlite3.Connection:
-    """Open an independently owned connection with the project's PRAGMA profile."""
+    """Открывает отдельное соединение с набором PRAGMA, принятым в проекте."""
     if timeout <= 0:
         raise ValueError("timeout must be positive")
 

@@ -523,6 +523,54 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
         finish_download.set()
         cancel_search(shutdown=True, wait_timeout=2)
 
+def test_anonymous_group_searches_have_independent_sessions_and_queue_owners():
+    chat_id = -100123
+    lyrics_service = MagicMock()
+    started = {
+        "anonymous_one": threading.Event(),
+        "anonymous_two": threading.Event(),
+        "known_user": threading.Event(),
+    }
+    cancel_events = {}
+
+    def blocking_search(query, context="", cancel_event=None):
+        owner = (
+            "anonymous_one" if "anonymous one" in query
+            else "anonymous_two" if "anonymous two" in query
+            else "known_user"
+        )
+        cancel_events[owner] = cancel_event
+        started[owner].set()
+        cancel_event.wait(timeout=3)
+        return None
+
+    lyrics_service.search.side_effect = blocking_search
+    _bot, (execute_search, _handle_refinement, cancel_search) = make_handlers(lyrics_service)
+
+    execute_search(chat_id, "строка anonymous one из песни", actor_id=None)
+    execute_search(chat_id, "строка anonymous two из песни", actor_id=0)
+    execute_search(chat_id, "строка known user из песни 111", actor_id=111)
+
+    try:
+        assert all(event.wait(timeout=1) for event in started.values())
+
+        # Anonymous cancellation is chat-scoped because Telegram does not
+        # disclose which administrator sent the command. It must not touch
+        # sessions that have a real Telegram user ID.
+        cancel_search(chat_id, actor_id=0)
+
+        assert cancel_events["anonymous_one"].is_set()
+        assert cancel_events["anonymous_two"].is_set()
+        assert not cancel_events["known_user"].is_set()
+
+        cancel_search(chat_id, actor_id=111)
+        assert cancel_events["known_user"].is_set()
+    finally:
+        cancel_search(chat_id, actor_id=0)
+        cancel_search(chat_id, actor_id=111)
+        cancel_search(shutdown=True, wait_timeout=2)
+
+
 def test_group_users_have_independent_music_search_sessions():
     lyrics_service = MagicMock()
     started = {

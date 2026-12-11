@@ -118,6 +118,22 @@ def make_callback(chat_id, user_id, message_id, action, callback_id):
     )
 
 
+def test_anonymous_group_sender_gets_single_message_music_guidance():
+    bot, _pending, show_menu, _handle_callback, _register_music = make_environment()
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=-100123),
+        from_user=SimpleNamespace(id=1087968824, username="GroupAnonymousBot"),
+        sender_chat=SimpleNamespace(id=-100123),
+        text="🎧 Найти и скачать песню",
+    )
+
+    show_menu(message)
+
+    assert len(bot.sent) == 1
+    assert "Отправь запрос целиком одним сообщением" in bot.sent[0][1]
+    assert bot.sent[0][2].get("reply_markup") is None
+
+
 def test_group_user_cannot_activate_mode_from_another_users_music_menu(monkeypatch):
     monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
     chat_id = -100123

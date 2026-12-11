@@ -19,6 +19,8 @@ from security.moderation_coordinator import ModerationCoordinator
 from services.ai_service import AIService
 from services.lyrics_service import LyricsService
 from services.music_service import MusicService
+from services.subscription_service import SubscriptionService
+from handlers.subscription_handlers import SubscriptionHandlers
 from services.groq_usage import set_quota_alert_callback
 from storage.history_repository import HistoryRepository
 from storage.moderation_repository import ModerationRepository
@@ -177,6 +179,9 @@ def create_application() -> Application:
 
         moderation_repository = ModerationRepository()
         moderation_coordinator = ModerationCoordinator(bot, moderation_repository)
+        subscription_service = SubscriptionService(bot.get_chat_member)
+        subscription_handlers = SubscriptionHandlers(bot, subscription_service)
+        subscription_handlers.register_handlers()
 
         def audit_request_rejection(actor_id, decision, content_length) -> bool:
             return moderation_coordinator.handle_rejection(
@@ -212,9 +217,14 @@ def create_application() -> Application:
             on_rejection=audit_request_rejection,
             on_limit_warning=moderation_coordinator.handle_limit_warning,
         )
-        set_update_admission_handler(
-            lambda update: moderation_coordinator.admit_update(update, request_guard)
-        )
+        def admit_update(update) -> bool:
+            if not subscription_handlers.admit_update(update):
+                return False
+            if getattr(update, "data", None) == "nvsub:check":
+                return True
+            return moderation_coordinator.admit_update(update, request_guard)
+
+        set_update_admission_handler(admit_update)
 
         terminal_console = TerminalConsole()
 

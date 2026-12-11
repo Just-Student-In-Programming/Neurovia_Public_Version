@@ -134,12 +134,12 @@ def register_admin_handlers(
     terminal_console=None,
     moderation_repository=None,
 ) -> None:
-    """Register three advertised admin commands and redirect the legacy /status command."""
+    """Регистрирует административные команды и перенаправляет устаревшую /status."""
     def register(name, callback):
         def handler(message):
             callback(message)
         handler.__name__ = f"admin_{name}_handler"
-        # Do not shadow public /help in private chats or ordinary groups.
+        # Не перехватываем публичную команду /help в личных чатах и обычных группах.
         bot.message_handler(commands=[name], func=_is_authorized)(handler)
 
     def console(message):
@@ -214,7 +214,7 @@ def register_admin_handlers(
     )(refresh_diagnostics)
 
     def execute_moderation_action(action, target_user_id, admin_id):
-        """Shared state transition, audit logging and notification for moderation."""
+        """Выполняет переход состояния модерации, аудит и уведомление."""
         if action == "block" and target_user_id in config.ADMIN_IDS:
             return "Администратор исключён из санкций.", False
 
@@ -462,8 +462,8 @@ def register_admin_handlers(
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         if is_admin:
-            # Keep only the recovery action for legacy block state; new blocks
-            # are rejected by execute_moderation_action.
+            # Оставляем только восстановительное действие для старого состояния блокировки;
+            # новые блокировки обрабатываются через execute_moderation_action.
             if summary["is_blocked"]:
                 markup.add(types.InlineKeyboardButton("✅ Снять старую блокировку", callback_data=f"nvmod:unblock:{user_id}"))
         else:

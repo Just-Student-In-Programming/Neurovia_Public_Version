@@ -1,4 +1,4 @@
-"""Structured security event logging without storing message contents."""
+"""Структурированное журналирование событий безопасности без содержимого сообщений."""
 
 import json
 import logging
@@ -12,10 +12,10 @@ from core.timezone_config import BOT_TZ
 
 
 class SecurityLogger:
-    """Writes structured, daily JSONL security events.
+    """Записывает структурированные события безопасности в ежедневные JSONL-файлы.
 
-    Callers provide operational metadata only. Message bodies, credentials,
-    tokens, and file contents must never be passed to this logger.
+    Вызывающие компоненты передают только эксплуатационные метаданные. Тексты
+    сообщений, учётные данные, токены и содержимое файлов передавать запрещено.
     """
 
     _ALLOWED_CATEGORIES = {
@@ -43,7 +43,7 @@ class SecurityLogger:
         actor_id: int | str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        """Append one validated event and return its unique event ID."""
+        """Добавляет проверенное событие и возвращает его уникальный идентификатор."""
 
         category = category.upper()
         severity = severity.upper()
@@ -89,7 +89,7 @@ class SecurityLogger:
         return event_id
 
     def _cleanup_old_logs(self, today) -> None:
-        """Delete only this logger's daily files older than the retention window."""
+        """Удаляет только ежедневные файлы этого журнала старше срока хранения."""
         cutoff = today - timedelta(days=self._retention_days)
         try:
             for path in self._directory.glob("security-????-??-??.jsonl"):
@@ -112,10 +112,10 @@ class SecurityLogger:
         category: str | None = None,
         minimum_severity: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read a bounded, newest-first view of recent security events.
+        """Возвращает ограниченный список последних событий безопасности, начиная с новых.
 
-        Only the logger's own daily JSONL files are considered. Each file read
-        is capped so a large or damaged log cannot cause an unbounded read.
+        Читаются только ежедневные JSONL-файлы этого журнала. Объём чтения каждого
+        файла ограничен, чтобы большой или повреждённый журнал не вызвал чрезмерную нагрузку.
         """
         limit = max(1, min(int(limit), 25))
         category_filter = category.upper() if category else None
@@ -175,7 +175,7 @@ class SecurityLogger:
 
     @classmethod
     def _sanitize_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
-        """Keep metadata small and reject fields likely to contain secrets/content."""
+        """Ограничивает объём метаданных и отклоняет поля, которые могут содержать секреты или содержимое сообщений."""
 
         forbidden_exact = {
             "text", "message", "body", "content", "password",

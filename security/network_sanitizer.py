@@ -1,4 +1,4 @@
-"""Mask public IP addresses in network exports while preserving local endpoints."""
+"""Скрывает публичные IP-адреса в сетевых отчётах, сохраняя локальные адреса."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def _is_safe_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def sanitize_network_report(report_text: str) -> str:
-    """Mask public IPv4/IPv6 endpoints, including addresses displayed with ports."""
+    """Маскирует публичные адреса IPv4/IPv6, в том числе указанные вместе с портом."""
 
     def replace(match: re.Match[str]) -> str:
         address_token = (

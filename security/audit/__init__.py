@@ -1,4 +1,4 @@
-"""Security audit logging."""
+"""Аудит событий безопасности."""
 
 from security.audit.security_logger import SecurityLogger
 

@@ -1,4 +1,4 @@
-"""Repository interface for persistent user moderation."""
+"""Интерфейс доступа к сохранённым данным пользовательской модерации."""
 
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +13,22 @@ class ModerationRepository:
 
     def __init__(self, database_path: str | Path | None = None) -> None:
         self.store = SQLiteModerationStore(database_path or DATABASE_PATH)
+
+    def register_user_if_new(
+        self,
+        user_id: int,
+        *,
+        username: str | None = None,
+        first_name: str | None = None,
+        last_name: str | None = None,
+    ) -> bool:
+        """Create a moderation profile once and report whether it is new."""
+        return self.store.register_user_if_new(
+            user_id,
+            username=username,
+            first_name=first_name,
+            last_name=last_name,
+        )
 
     def check_access(
         self,

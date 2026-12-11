@@ -1,3 +1,5 @@
+"""Telegram music search, session management, and lyrics UI handlers."""
+
 import html
 import inspect
 import itertools
@@ -23,7 +25,7 @@ from core.request_context import (
     trace_id_var,
     user_id_var,
 )
-from handlers.common import log_incoming, record_user_callback
+from handlers.common import get_message_actor_id, log_incoming, record_user_callback
 from handlers.keyboards import SYSTEM_REPLY_BUTTONS, MUSIC_BUTTON, build_main_keyboard
 from presentation import MessageRenderer
 from presentation.telegram_delivery import safe_answer_callback_query
@@ -73,6 +75,7 @@ class MusicSearchSession:
 
 
 SESSION_TTL_SECONDS = 30 * 60
+ANONYMOUS_SESSION_KEY_OFFSET = 1 << 62
 LYRICS_PAGE_MAX_CHARS = 1100
 LYRICS_INPUT_MAX_CHARS = 20000
 
@@ -103,6 +106,7 @@ class LyricsUIState:
 
     @staticmethod
     def key(scope_key: tuple[int, int], track_id: str):
+        """Build the cache key for one track within a user/chat scope."""
         return scope_key, str(track_id)
 
     def _remove(self, cache_key) -> None:
@@ -116,6 +120,7 @@ class LyricsUIState:
             self.active_tracks.pop(scope_key, None)
 
     def prune(self, now: float | None = None) -> None:
+        """Remove expired entries and enforce the configured track limit."""
         current = self._clock() if now is None else now
         with self._lock:
             expired = [
@@ -132,6 +137,7 @@ class LyricsUIState:
         self.access[cache_key] = self._clock()
 
     def get_pages(self, scope_key, track_id):
+        """Return cached lyric pages and refresh their access time."""
         cache_key = self.key(scope_key, track_id)
         with self._lock:
             self.prune()
@@ -141,6 +147,7 @@ class LyricsUIState:
             return pages
 
     def get_active_track(self, scope_key):
+        """Return the most recently active cached track for a scope."""
         with self._lock:
             self.prune()
             track_id = self.active_tracks.get(scope_key)
@@ -154,6 +161,7 @@ class LyricsUIState:
             return track_id
 
     def get_title(self, scope_key, track_id: str) -> str | None:
+        """Return the cached display title for a track."""
         cache_key = self.key(scope_key, track_id)
         with self._lock:
             self.prune()
@@ -162,6 +170,7 @@ class LyricsUIState:
             return self.titles.get(cache_key)
 
     def get_mode(self, cache_key) -> str | None:
+        """Return the cached lyrics interaction mode."""
         with self._lock:
             self.prune()
             if cache_key in self.pages:
@@ -169,11 +178,13 @@ class LyricsUIState:
             return self.modes.get(cache_key)
 
     def get_last_page(self, cache_key) -> int:
+        """Return the last displayed page index, defaulting to the first page."""
         with self._lock:
             self.prune()
             return int(self.last_pages.get(cache_key, 0))
 
     def set_last_page(self, cache_key, page_index: int) -> None:
+        """Store the last displayed page index for a cached track."""
         with self._lock:
             self.prune()
             if cache_key in self.pages:
@@ -191,6 +202,7 @@ class LyricsUIState:
         last_page: int = 0,
         make_active: bool = True,
     ) -> None:
+        """Store lyric pages and their display metadata in the bounded cache."""
         cache_key = self.key(scope_key, track_id)
         with self._lock:
             self.prune()
@@ -294,6 +306,7 @@ def register_music_handlers(
     Callable[..., bool],
     Callable[..., None],
 ]:
+    """Register music commands, callbacks, and per-user search sessions."""
     sessions: dict[tuple[int, int], MusicSearchSession] = {}
     sessions_lock = threading.RLock()
     session_ids = itertools.count(1)
@@ -452,7 +465,7 @@ def register_music_handlers(
         ):
             # Anonymous Telegram updates have no stable sender ID. Keep their
             # queue identity session-scoped instead of sharing abs(chat_id).
-            queue_owner_id = (1 << 62) + session.session_id
+            queue_owner_id = ANONYMOUS_SESSION_KEY_OFFSET + session.session_id
         accepted, reason, queue_position = music_task_queue.submit(
             queue_owner_id,
             session,
@@ -518,6 +531,22 @@ def register_music_handlers(
         )
         return chat_id, actor_id if valid_actor else 0
 
+    def session_storage_key(
+        chat_id: int,
+        session: MusicSearchSession,
+    ) -> tuple[int, int]:
+        owner_id = session.owner_id
+        if (
+            isinstance(owner_id, int)
+            and not isinstance(owner_id, bool)
+            and owner_id > 0
+        ):
+            return session_key(chat_id, owner_id)
+        # Telegram hides anonymous administrators' user IDs. Give every
+        # anonymous operation its own storage/queue identity instead of
+        # sharing one mutable chat-level session.
+        return chat_id, (1 << 62) + session.session_id
+
     def current_session(
         chat_id: int,
         session_id: int | None = None,
@@ -525,10 +554,7 @@ def register_music_handlers(
     ) -> MusicSearchSession | None:
         expired_key = None
         with sessions_lock:
-            if actor_id is not None:
-                key = session_key(chat_id, actor_id)
-                session = sessions.get(key)
-            elif session_id is not None:
+            if session_id is not None:
                 match = next(
                     (
                         (key, value)
@@ -538,6 +564,31 @@ def register_music_handlers(
                     (None, None),
                 )
                 key, session = match
+                if session is not None and actor_id is not None:
+                    valid_actor = (
+                        isinstance(actor_id, int)
+                        and not isinstance(actor_id, bool)
+                        and actor_id > 0
+                    )
+                    valid_owner = (
+                        isinstance(session.owner_id, int)
+                        and not isinstance(session.owner_id, bool)
+                        and session.owner_id > 0
+                    )
+                    # A callback from a group member may operate on an
+                    # anonymous session: Telegram does not reveal its author.
+                    if valid_owner and (not valid_actor or actor_id != session.owner_id):
+                        return None
+            elif actor_id is not None:
+                valid_actor = (
+                    isinstance(actor_id, int)
+                    and not isinstance(actor_id, bool)
+                    and actor_id > 0
+                )
+                if not valid_actor:
+                    return None
+                key = session_key(chat_id, actor_id)
+                session = sessions.get(key)
             else:
                 matches = [
                     (key, value) for key, value in sessions.items()
@@ -557,8 +608,6 @@ def register_music_handlers(
                 release_unowned_session_guard(session)
                 music_pending.pop(key, None)
                 expired_key = key
-            elif session_id is not None and session.session_id != session_id:
-                return None
             else:
                 session.last_activity = now
                 bind_music_session_context(chat_id, session)
@@ -636,11 +685,31 @@ def register_music_handlers(
                 for key, _session in affected_items:
                     sessions.pop(key, None)
                 clear_music_modes_for_chat(chat_id)
-            else:
+            elif (
+                isinstance(actor_id, int)
+                and not isinstance(actor_id, bool)
+                and actor_id > 0
+            ):
                 key = session_key(chat_id, actor_id)
                 session = sessions.pop(key, None)
                 affected_items = [(key, session)] if session is not None else []
                 music_pending.pop(key, None)
+            else:
+                # An anonymous Telegram sender cannot be mapped to one admin.
+                # Cancel only anonymous operations in this chat, never named users.
+                affected_items = [
+                    (key, session)
+                    for key, session in sessions.items()
+                    if key[0] == chat_id
+                    and not (
+                        isinstance(session.owner_id, int)
+                        and not isinstance(session.owner_id, bool)
+                        and session.owner_id > 0
+                    )
+                ]
+                for key, _session in affected_items:
+                    sessions.pop(key, None)
+                music_pending.pop(session_key(chat_id, 0), None)
 
             upload_may_complete = any(
                 session.upload_in_progress or session.upload_delivery_confirmed
@@ -687,7 +756,17 @@ def register_music_handlers(
     ) -> MusicSearchSession:
         expired_sessions = []
         now = time.monotonic()
-        key = session_key(chat_id, actor_id)
+        session_id = next(session_ids)
+        valid_actor = (
+            isinstance(actor_id, int)
+            and not isinstance(actor_id, bool)
+            and actor_id > 0
+        )
+        key = (
+            session_key(chat_id, actor_id)
+            if valid_actor
+            else (chat_id, ANONYMOUS_SESSION_KEY_OFFSET + session_id)
+        )
         with sessions_lock:
             for saved_key, saved_session in tuple(sessions.items()):
                 if now - saved_session.last_activity >= SESSION_TTL_SECONDS:
@@ -703,7 +782,7 @@ def register_music_handlers(
                 release_unowned_session_guard(previous)
 
             session = MusicSearchSession(
-                session_id=next(session_ids),
+                session_id=session_id,
                 cancel_event=threading.Event(),
                 clues=clues[-5:],
                 owner_id=actor_id,
@@ -830,7 +909,6 @@ def register_music_handlers(
 
     def clear_search_status(chat_id: int, session: MusicSearchSession) -> None:
         """Remove the temporary search-status message when it is no longer useful."""
-
         message_id = session.status_message_id
         session.status_message_id = None
         if message_id is None:
@@ -1067,7 +1145,6 @@ def register_music_handlers(
         song_candidates: list[dict] | None = None,
     ) -> None:
         """Search YouTube and SoundCloud without losing the active session."""
-
         session.phase = "audio_search"
         set_session_id(session.session_id)
         logger.info(
@@ -1209,7 +1286,6 @@ def register_music_handlers(
         query: str,
     ) -> None:
         """Resolve a song with Genius/LRCLIB, then discover selectable audio."""
-
         set_session_id(session.session_id)
 
         def worker() -> None:
@@ -1357,7 +1433,6 @@ def register_music_handlers(
         existing rate-limit decision. Its active slot is released while the
         task waits and reserved again only when the queue starts a worker.
         """
-
         # None previously meant "cancel every user's session" inside
         # cancel_music_search. Use a dedicated anonymous scope instead.
         if (
@@ -1443,7 +1518,8 @@ def register_music_handlers(
 
         try:
             delete_music_screen(chat_id, actor_id=actor_id)
-            cancel_music_search(chat_id, actor_id=actor_id)
+            if actor_id > 0:
+                cancel_music_search(chat_id, actor_id=actor_id)
             session = create_session(chat_id, [query], actor_id=actor_id)
         except Exception:
             # A transferred lease must not leak if session initialization
@@ -1566,6 +1642,11 @@ def register_music_handlers(
             or actor_id <= 0
         ):
             actor_id = 0
+
+        if actor_id == 0:
+            # No stable sender identity means a follow-up cannot be attributed
+            # safely to one of several anonymous group operations.
+            return False
 
         session = current_session(chat_id, actor_id=actor_id)
         if session is None:
@@ -1847,7 +1928,7 @@ def register_music_handlers(
         # upload for the same selected track.
         with sessions_lock:
             if (
-                sessions.get(session_key(chat_id, session.owner_id)) is not session
+                sessions.get(session_storage_key(chat_id, session)) is not session
                 or session.cancel_event.is_set()
                 or session.phase != "audio_candidates"
                 or (message_id is not None and message_id != session.results_message_id)
@@ -1863,7 +1944,7 @@ def register_music_handlers(
         if not allowed:
             with sessions_lock:
                 if (
-                    sessions.get(session_key(chat_id, session.owner_id)) is session
+                    sessions.get(session_storage_key(chat_id, session)) is session
                     and session.phase == "download_queued"
                 ):
                     session.phase = "audio_candidates"
@@ -1871,7 +1952,7 @@ def register_music_handlers(
 
         with sessions_lock:
             if (
-                sessions.get(session_key(chat_id, session.owner_id)) is not session
+                sessions.get(session_storage_key(chat_id, session)) is not session
                 or session.cancel_event.is_set()
                 or session.phase != "download_queued"
             ):
@@ -1908,7 +1989,7 @@ def register_music_handlers(
 
                 with sessions_lock:
                     if (
-                        sessions.get(session_key(chat_id, session.owner_id)) is not session
+                        sessions.get(session_storage_key(chat_id, session)) is not session
                         or session.cancel_event.is_set()
                     ):
                         return
@@ -2131,7 +2212,7 @@ def register_music_handlers(
                         with session.upload_lock:
                             with sessions_lock:
                                 if (
-                                    sessions.get(session_key(chat_id, session.owner_id)) is not session
+                                    sessions.get(session_storage_key(chat_id, session)) is not session
                                     or session.cancel_event.is_set()
                                 ):
                                     return
@@ -2166,7 +2247,7 @@ def register_music_handlers(
                                 with sessions_lock:
                                     session.upload_in_progress = False
                             with sessions_lock:
-                                if sessions.get(session_key(chat_id, session.owner_id)) is session:
+                                if sessions.get(session_storage_key(chat_id, session)) is session:
                                     # Mark delivery before any follow-up UI cleanup.
                                     # A cleanup error must never make the same track
                                     # appear selectable for an automatic retry.
@@ -2317,7 +2398,7 @@ def register_music_handlers(
         if not queued:
             with sessions_lock:
                 if (
-                    sessions.get(session_key(chat_id, session.owner_id)) is session
+                    sessions.get(session_storage_key(chat_id, session)) is session
                     and session.phase in {"download_queued", "downloading"}
                 ):
                     session.phase = "audio_candidates"
@@ -2375,7 +2456,7 @@ def register_music_handlers(
     @bot.message_handler(func=lambda message: message.text in {MUSIC_BUTTON, "Музыка 🎵"})
     def show_music_menu(message):
         chat_id = message.chat.id
-        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        actor_id = get_message_actor_id(message)
         scope_key = session_key(chat_id, actor_id)
         # Switch input routing before performing the menu action.
         music_pending.pop(scope_key, None)
@@ -2387,6 +2468,13 @@ def register_music_handlers(
         ):
             cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
         user_logger.info(log_incoming(message, "меню музыки"))
+        if actor_id is None:
+            bot.send_message(
+                chat_id,
+                "В анонимном режиме меню не может связать следующие сообщения с твоим запросом. "
+                "Отправь запрос целиком одним сообщением.",
+            )
+            return
         show_music_screen(
             chat_id,
             "🎶 Что будем слушать?\nВыбери, что хочешь сделать.",
@@ -2398,7 +2486,7 @@ def register_music_handlers(
 
     def should_receive_user_lyrics(message) -> bool:
         text = getattr(message, "text", None) or ""
-        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        actor_id = get_message_actor_id(message)
         chat = getattr(message, "chat", None)
         if (
             not text
@@ -2418,7 +2506,9 @@ def register_music_handlers(
     )
     def receive_user_lyrics(message):
         chat_id = message.chat.id
-        actor_id = message.from_user.id
+        actor_id = get_message_actor_id(message)
+        if actor_id is None:
+            return
         scope_key = session_key(chat_id, actor_id)
         supplied_text = (message.text or "").strip()
         mode = music_pending.get(scope_key)
@@ -2903,13 +2993,7 @@ def register_music_handlers(
     @bot.message_handler(commands=["cancel"])
     def cancel_music(message):
         chat_id = message.chat.id
-        actor_id = getattr(getattr(message, "from_user", None), "id", None)
-        if (
-            not isinstance(actor_id, int)
-            or isinstance(actor_id, bool)
-            or actor_id <= 0
-        ):
-            actor_id = 0
+        actor_id = get_message_actor_id(message) or 0
         scope_key = session_key(chat_id, actor_id)
         user_logger.info(log_incoming(message, "команду /cancel"))
         # Clear input routing before cancelling background work.

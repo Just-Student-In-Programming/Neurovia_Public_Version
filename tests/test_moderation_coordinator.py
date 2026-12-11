@@ -761,3 +761,49 @@ def test_current_reply_keyboard_labels_are_classified_as_limited_actions():
             is_callback=False,
         ) == result
 
+
+
+def test_new_user_notification_is_sent_once_with_existing_admin_callbacks(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -1009876543210)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+    bot = FakeBot()
+    coordinator = ModerationCoordinator(bot, repository)
+    guard = RequestGuard(min_interval_seconds=0, total_requests_per_minute=100)
+
+    first = make_message(user_id=654321, chat_id=456, username="first_user")
+    assert coordinator.admit_update(first, guard) is True
+    assert len(bot.messages) == 1
+
+    chat_id, text, kwargs = bot.messages[0]
+    assert chat_id == config.ADMIN_CHAT_ID
+    assert "Новый пользователь Neurovia" in text
+    assert "first_user" in text
+    buttons = [
+        button.callback_data
+        for row in kwargs["reply_markup"].keyboard
+        for button in row
+    ]
+    assert buttons == ["nvadmin:user:654321", "nvmod:block:654321"]
+
+    second = make_message(user_id=654321, chat_id=456, username="first_user")
+    assert coordinator.admit_update(second, guard) is True
+    assert len(bot.messages) == 1
+
+
+def test_admin_first_seen_does_not_send_new_user_notification(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -1009876543210)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({123}))
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+    bot = FakeBot()
+    coordinator = ModerationCoordinator(bot, repository)
+
+    assert coordinator.admit_update(
+        make_message(user_id=123, text="/start", content_type="text"),
+        RequestGuard(min_interval_seconds=0),
+    ) is True
+    assert bot.messages == []

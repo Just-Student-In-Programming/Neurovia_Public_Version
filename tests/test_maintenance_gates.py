@@ -135,6 +135,22 @@ def test_all_callbacks_are_blocked_during_maintenance(monkeypatch):
     bot.answer_callback_query.assert_called_once()
 
 
+def test_admin_and_moderation_callbacks_are_blocked_during_maintenance(monkeypatch):
+    bot = _register_with_stubbed_components(monkeypatch)
+    monkeypatch.setattr(
+        handlers_module,
+        "get_maintenance_state",
+        lambda: {"enabled": True},
+    )
+
+    for callback_data in ("nvadmin:card:123", "nvmod:ban:123"):
+        call = Mock(id=f"callback-{callback_data}", data=callback_data)
+        assert _callback_filter(bot)(call) is True
+        _callback_gate(bot)(call)
+
+    assert bot.answer_callback_query.call_count == 2
+
+
 def test_global_shutdown_invalidates_top10_before_waiting_for_music_workers(monkeypatch):
     bot = FakeBot()
     events = []

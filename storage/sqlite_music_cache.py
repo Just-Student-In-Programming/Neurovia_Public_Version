@@ -1,4 +1,4 @@
-"""Disk-backed music metadata/search cache with bounded in-memory LRU."""
+"""Кэш музыкальных метаданных и поиска в SQLite с ограниченным LRU в памяти."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _normalize_query(value: str) -> str:
 
 
 class SQLiteMusicCache:
-    """Cache search results on disk and retain a byte-bounded LRU in RAM."""
+    """Сохраняет результаты поиска на диске и удерживает ограниченный по объёму LRU в памяти."""
 
     def __init__(
         self,
@@ -339,7 +339,7 @@ class SQLiteMusicCache:
         *,
         ttl_seconds: int = 24 * 60 * 60,
     ) -> None:
-        """Persist a provider lyric payload in the existing search-cache table."""
+        """Сохраняет текст песни от внешнего источника в существующую таблицу поискового кэша."""
         identity = str(track_id or "").strip()
         if not identity or not isinstance(record, dict):
             return
@@ -355,7 +355,7 @@ class SQLiteMusicCache:
         )
 
     def get_lyrics_record(self, track_id: str | int) -> dict[str, Any] | None:
-        """Look up a cached lyrics payload by provider track ID."""
+        """Ищет сохранённый текст песни по ID трека во внешнем источнике."""
         identity = str(track_id or "").strip()
         if not identity:
             return None
@@ -438,7 +438,7 @@ class SQLiteMusicCache:
         url: str | None = None,
         max_age_seconds: int = 7 * 24 * 60 * 60,
     ) -> dict[str, Any] | None:
-        """Возвращает сохранённые метаданные трека или None."""
+        """Возвращает сохранённые метаданные трека либо None, если записи нет."""
         identity = track_id or url
         if not identity:
             return None
@@ -553,7 +553,7 @@ class SQLiteMusicCache:
         *,
         ttl_seconds: int = 6 * 60 * 60,
     ) -> dict[str, Any] | None:
-        """Return persisted Top-10 artist metadata while its TTL is valid."""
+        """Возвращает сохранённые данные Top-10 исполнителя, пока действует TTL."""
         normalized = _normalize_query(artist)
         if not normalized:
             return None
@@ -608,7 +608,7 @@ class SQLiteMusicCache:
         ttl_seconds: int = 6 * 60 * 60,
         max_artists: int = 1000,
     ) -> None:
-        """Persist up to ten track titles for an artist, bounded by artist count."""
+        """Сохраняет до десяти названий треков исполнителя с ограничением числа исполнителей."""
         normalized = _normalize_query(query)
         if not normalized or not artist.strip() or not tracks or ttl_seconds < 1 or max_artists < 1:
             return
@@ -679,7 +679,7 @@ class SQLiteMusicCache:
                 connection.close()
 
     def clear_artist_popular(self, query: str | None = None) -> None:
-        """Clear all persisted Top-10 entries or one normalized artist query."""
+        """Очищает все записи Top-10 или запись одного нормализованного запроса исполнителя."""
         connection = None
         try:
             with self._write_lock:
@@ -699,7 +699,7 @@ class SQLiteMusicCache:
                 connection.close()
 
     def close(self) -> None:
-        """Release in-memory cache state; SQLite connections are per operation."""
+        """Освобождает состояние кэша в памяти; соединения SQLite создаются на каждую операцию."""
         with self._lock:
             self._memory.clear()
             self._memory_size = 0

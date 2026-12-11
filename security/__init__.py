@@ -1,4 +1,4 @@
-"""Security components for Neurovia."""
+"""Компоненты безопасности Neurovia."""
 
 from security.audit.security_logger import SecurityLogger
 from security.request_guard import GuardDecision, RequestGuard

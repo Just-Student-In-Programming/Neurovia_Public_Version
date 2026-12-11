@@ -1,3 +1,5 @@
+"""Telegram handlers for voice, photo, and other incoming media."""
+
 import base64
 import io
 import logging
@@ -10,6 +12,7 @@ import config
 from core.request_context import trace_id_var
 from handlers.common import (
     TypingStatus,
+    get_message_actor_id,
     log_incoming,
     process_ai_message,
     send_quota_notice,
@@ -98,7 +101,7 @@ def _cancel_music_search_for_actor(cancel_music_search, message) -> None:
     """Cancel only the session owned by a sender whose Telegram ID is known."""
     if cancel_music_search is None:
         return
-    actor_id = getattr(getattr(message, "from_user", None), "id", None)
+    actor_id = get_message_actor_id(message)
     if (
         not isinstance(actor_id, int)
         or isinstance(actor_id, bool)
@@ -117,6 +120,7 @@ def register_media_handlers(
     cancel_music_search=None,
     request_guard=None,
 ) -> None:
+    """Register Telegram handlers for incoming media messages."""
 
     def _handle_voice(message, music_search_handler=None, typing_status=None, guard_decision=None):
         chat_id = message.chat.id
@@ -179,7 +183,7 @@ def register_media_handlers(
                 return
 
             media_client = _media_groq_client(groq_client)
-            user_id = getattr(getattr(message, "from_user", None), "id", None)
+            user_id = get_message_actor_id(message)
             context_token = set_current_user(user_id)
             try:
                 with voice_path.open("rb") as audio_file:
@@ -217,11 +221,11 @@ def register_media_handlers(
                     chat_id,
                     user_text,
                     on_music_search=music_search_handler or on_music_search,
-                    actor_id=getattr(message.from_user, "id", None),
+                    actor_id=get_message_actor_id(message),
                     actor_name=(
-                        getattr(message.from_user, "first_name", None)
-                        or getattr(message.from_user, "username", None)
-                    ),
+                        getattr(getattr(message, "from_user", None), "first_name", None)
+                        or getattr(getattr(message, "from_user", None), "username", None)
+                    ) if get_message_actor_id(message) is not None else None,
                     typing_status=typing_status,
                     request_type="voice",
                     guard_checked=guard_decision is not None,
@@ -240,7 +244,7 @@ def register_media_handlers(
                 exc.retry_after,
                 exc_info=True,
             )
-            actor_id = getattr(getattr(message, "from_user", None), "id", None)
+            actor_id = get_message_actor_id(message)
             user_logger.error(
                 "ERROR | chat=%s | user_id=%s | reason=whisper_quota_exceeded",
                 chat_id,
@@ -248,11 +252,11 @@ def register_media_handlers(
             )
             send_quota_notice(
                 bot, chat_id, exc, feature="voice",
-                actor_id=getattr(getattr(message, "from_user", None), "id", None),
+                actor_id=get_message_actor_id(message),
             )
         except Exception:
             logger.exception("Ошибка обработки голосового сообщения в чате %s", chat_id)
-            actor_id = getattr(getattr(message, "from_user", None), "id", None)
+            actor_id = get_message_actor_id(message)
             user_logger.error(
                 "ERROR | chat=%s | user_id=%s | reason=voice_processing_failed",
                 chat_id,
@@ -286,7 +290,7 @@ def register_media_handlers(
                 groq_client,
                 image_bytes,
                 "Опиши стикер коротко, 3–6 словами. Укажи эмоцию или действие.",
-                getattr(message.from_user, "id", None),
+                get_message_actor_id(message),
                 "sticker",
             )
             prompt = f"[Стикер: {description}]"
@@ -297,7 +301,7 @@ def register_media_handlers(
             )
             send_quota_notice(
                 bot, chat_id, exc, feature="photo",
-                actor_id=getattr(getattr(message, "from_user", None), "id", None),
+                actor_id=get_message_actor_id(message),
             )
             return
         except Exception:
@@ -312,11 +316,11 @@ def register_media_handlers(
             prompt,
             on_music_search=music_search_handler or on_music_search,
             is_sticker=True,
-            actor_id=getattr(message.from_user, "id", None),
+            actor_id=get_message_actor_id(message),
             actor_name=(
-                getattr(message.from_user, "first_name", None)
-                or getattr(message.from_user, "username", None)
-            ),
+                getattr(getattr(message, "from_user", None), "first_name", None)
+                or getattr(getattr(message, "from_user", None), "username", None)
+            ) if get_message_actor_id(message) is not None else None,
             request_type="sticker",
             guard_checked=guard_decision is not None,
             guard_decision=guard_decision,
@@ -333,7 +337,7 @@ def register_media_handlers(
                 groq_client,
                 image_bytes,
                 "Перепиши текст или условие задачи с картинки. Если текста нет, кратко опиши изображение.",
-                getattr(message.from_user, "id", None),
+                get_message_actor_id(message),
                 "photo",
             )
             caption = f" Подпись пользователя: «{message.caption}». " if message.caption else ""
@@ -345,7 +349,7 @@ def register_media_handlers(
             )
             send_quota_notice(
                 bot, chat_id, exc, feature="photo",
-                actor_id=getattr(getattr(message, "from_user", None), "id", None),
+                actor_id=get_message_actor_id(message),
             )
             return
         except Exception:
@@ -358,11 +362,11 @@ def register_media_handlers(
             chat_id,
             prompt,
             on_music_search=music_search_handler or on_music_search,
-            actor_id=getattr(message.from_user, "id", None),
+            actor_id=get_message_actor_id(message),
             actor_name=(
-                getattr(message.from_user, "first_name", None)
-                or getattr(message.from_user, "username", None)
-            ),
+                getattr(getattr(message, "from_user", None), "first_name", None)
+                or getattr(getattr(message, "from_user", None), "username", None)
+            ) if get_message_actor_id(message) is not None else None,
             typing_status=typing_status,
             request_type="photo",
             guard_checked=guard_decision is not None,
@@ -383,7 +387,7 @@ def register_media_handlers(
     def _run_guarded_media(message, handler, media_type: str) -> None:
         # Voice logging is deferred until Whisper completes so the recognized
         # text can be included. Other media is logged only after admission.
-        user_id = getattr(getattr(message, "from_user", None), "id", None)
+        user_id = get_message_actor_id(message)
         guard_id = (
             user_id
             if isinstance(user_id, int)

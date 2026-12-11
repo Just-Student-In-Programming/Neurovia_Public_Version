@@ -1,3 +1,5 @@
+"""Shared Telegram handler utilities for logging, delivery, and request flow."""
+
 import json
 import logging
 import math
@@ -90,6 +92,28 @@ def send_quota_notice(
         ai_logger.exception("telegram.out | quota_notice_failed=true")
 
 
+ANONYMOUS_GROUP_BOT_ID = 1087968824
+ANONYMOUS_GROUP_BOT_USERNAME = "groupanonymousbot"
+
+
+def get_message_actor_id(message) -> int | None:
+    """Return a stable human sender ID, excluding Telegram's anonymous chat sender."""
+    if getattr(message, "sender_chat", None) is not None:
+        return None
+
+    user = getattr(message, "from_user", None)
+    actor_id = getattr(user, "id", None)
+    username = str(getattr(user, "username", "") or "").casefold()
+    if (
+        actor_id == ANONYMOUS_GROUP_BOT_ID
+        or username == ANONYMOUS_GROUP_BOT_USERNAME
+    ):
+        return None
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool) or actor_id <= 0:
+        return None
+    return actor_id
+
+
 _MESSAGE_TYPE_ALIASES = {
     "текст": "text",
     "фото": "photo",
@@ -103,7 +127,6 @@ _MESSAGE_TYPE_ALIASES = {
 
 def _plural(value: int, forms: tuple[str, str, str]) -> str:
     """Выбирает правильную форму существительного."""
-
     last_two = value % 100
     last_digit = value % 10
 
@@ -119,7 +142,6 @@ def _plural(value: int, forms: tuple[str, str, str]) -> str:
 
 def format_delay(seconds: int) -> str:
     """Преобразует задержку в читаемый формат."""
-
     seconds = max(0, int(seconds))
 
     days, remainder = divmod(seconds, 86400)
@@ -188,23 +210,14 @@ def log_incoming(
     message_content_override=_UNSET_MESSAGE_CONTENT,
 ) -> str:
     """Формирует событие с метаданными и содержимым входящего сообщения."""
-
-    user = getattr(message, "from_user", None)
-    actor_id = getattr(user, "id", None)
-    if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0:
+    actor_id = get_message_actor_id(message)
+    if actor_id is not None:
         try:
             get_runtime_metrics().record_user_request(actor_id)
         except Exception:
             logger.exception("Не удалось сохранить входящее обращение пользователя.")
 
-    raw_user_id = getattr(user, "id", None)
-    user_id = (
-        raw_user_id
-        if isinstance(raw_user_id, int)
-        and not isinstance(raw_user_id, bool)
-        and raw_user_id > 0
-        else "unknown"
-    )
+    user_id = actor_id if actor_id is not None else "unknown"
 
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", "unknown")
@@ -285,7 +298,6 @@ def _typing_worker(
     stop_event: threading.Event,
 ) -> None:
     """Периодически отправляет индикатор набора текста."""
-
     while not stop_event.is_set():
         try:
             bot.send_chat_action(chat_id, "typing")
@@ -341,7 +353,6 @@ def _send_ai_text(
     role: str | None = None,
 ) -> list:
     """Deliver AI output through the shared Telegram renderer."""
-
     return MessageRenderer(bot).send(chat_id, text)
 
 
@@ -364,7 +375,6 @@ def process_ai_message(
     guard_decision=None,
 ) -> None:
     """Generate and deliver one AI response while enforcing per-user limits."""
-
     request_started = get_request_started_at() or time.perf_counter()
     guard_user_id = (
         actor_id

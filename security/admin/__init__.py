@@ -1,1 +1,1 @@
-"""Administrative command definitions for Neurovia."""
+"""Определения административных команд Neurovia."""

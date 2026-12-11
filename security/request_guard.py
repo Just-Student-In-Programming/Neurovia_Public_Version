@@ -1,7 +1,7 @@
-"""Resource limits for incoming Telegram requests.
+"""Ограничивает частоту и ресурсоёмкость входящих запросов Telegram.
 
-The guard evaluates request cost and frequency, not message meaning. Per-user
-rate windows are independent by request category; concurrency remains shared.
+Лимитер не анализирует смысл сообщения. Окна частоты независимы по категориям,
+а ограничения параллельной обработки общие для пользователя.
 """
 
 import logging
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class GuardDecision:
-    """Result of attempting to reserve capacity for one request."""
+    """Результат попытки зарезервировать ресурсы для одного запроса."""
 
     allowed: bool
     reason: str | None = None
@@ -48,11 +48,11 @@ class _UserState:
 
 
 class RequestGuard:
-    """Thread-safe in-memory rate and workload limiter.
+    """Потокобезопасный ограничитель частоты и параллельной нагрузки в памяти.
 
-    A successful counted admission receives an opaque request_id. It can be
-    moved atomically to another category after AI intent classification without
-    changing the request's timestamp or concurrency reservation.
+    Успешный допуск получает внутренний request_id. После классификации намерения
+    запрос можно атомарно перенести в другую категорию без изменения времени
+    регистрации и резерва параллельной обработки.
     """
 
     def __init__(
@@ -144,7 +144,7 @@ class RequestGuard:
         return replace(decision, moderation_handled=handled)
 
     def notify_limit_warning(self, user_id: int, decision: GuardDecision) -> None:
-        """Deliver a warning when a configured category threshold is reached."""
+        """Отправляет предупреждение при достижении настроенного порога категории."""
         if not decision.limit_warning or self._on_limit_warning is None:
             return
         try:
@@ -190,7 +190,7 @@ class RequestGuard:
         defer_limit_warning: bool = False,
         check_min_interval: bool = True,
     ) -> GuardDecision:
-        """Apply category limits, optional cooldown and active capacity."""
+        """Проверяет лимиты категории, период ожидания и доступную параллельную ёмкость."""
         if (
             not isinstance(user_id, int)
             or isinstance(user_id, bool)
@@ -486,7 +486,7 @@ class RequestGuard:
         audit_rejection: bool = True,
         defer_limit_warning: bool = False,
     ) -> GuardDecision:
-        """Count one incoming Telegram update against the shared user window."""
+        """Учитывает входящий апдейт Telegram в общем окне запросов пользователя."""
         if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
             return self._notify_rejection(
                 None,
@@ -564,7 +564,7 @@ class RequestGuard:
         category: str,
         chat_id: int | None = None,
     ) -> GuardDecision:
-        """Move a counted request to another category without double-counting."""
+        """Переносит учтённый запрос в другую категорию без повторного списания."""
         if (
             not isinstance(user_id, int)
             or isinstance(user_id, bool)
@@ -655,7 +655,7 @@ class RequestGuard:
             activity_lock.release()
 
     def release(self, user_id: int) -> None:
-        """Release one previously acquired concurrency slot."""
+        """Освобождает ранее зарезервированный слот параллельной обработки."""
         if (
             not isinstance(user_id, int)
             or isinstance(user_id, bool)

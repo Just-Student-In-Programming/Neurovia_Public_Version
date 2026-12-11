@@ -1,4 +1,4 @@
-"""Safe SQLite maintenance for application shutdown."""
+"""Безопасное обслуживание баз SQLite при завершении приложения."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = False) -> None:
-    """Optimize one quiescent database and truncate its WAL after all writes."""
+    """Оптимизирует базу без активных операций и очищает WAL после завершения записей."""
     path = Path(database_path)
     if not path.exists():
         return
@@ -39,7 +39,7 @@ def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = F
 
 
 def run_default_sqlite_maintenance() -> bool:
-    """Maintain both Neurovia databases after all application workers stop."""
+    """Обслуживает обе базы Neurovia после остановки всех рабочих потоков приложения."""
     from config import DATABASE_PATH, MUSIC_CACHE_DB_PATH
 
     success = True

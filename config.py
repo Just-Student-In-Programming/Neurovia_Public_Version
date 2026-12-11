@@ -13,7 +13,7 @@ load_dotenv(BASE_DIR / ".env")
 
 
 def get_required_env(name: str) -> str:
-    """Получает обязательную переменную окружения."""
+    """Возвращает обязательную переменную окружения или сообщает об ошибке настройки."""
     value = os.getenv(name)
 
     if not value:
@@ -26,7 +26,7 @@ def get_required_env(name: str) -> str:
 
 
 def _get_positive_int_env(name: str, default: int) -> int:
-    """Read a positive integer setting and fail fast on invalid configuration."""
+    """Читает положительное целое значение и останавливает запуск при ошибке настройки."""
     raw_value = os.getenv(name, str(default))
     try:
         value = int(raw_value)
@@ -46,10 +46,49 @@ GROQ_API_KEY = get_required_env("GROQ_API_KEY")
 
 # Необязательные настройки
 GENIUS_TOKEN = os.getenv("GENIUS_TOKEN")
-# Optional YouTube Data API key for batched public video statistics.
+# Необязательный ключ YouTube Data API для пакетной загрузки публичной статистики видео.
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+_required_channel_id_raw = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
+REQUIRED_CHANNEL_ID: int | None = None
+REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", "").strip()
+if _required_channel_id_raw:
+    try:
+        REQUIRED_CHANNEL_ID = int(_required_channel_id_raw)
+    except ValueError as exc:
+        raise ValueError("REQUIRED_CHANNEL_ID должен быть числовым Telegram ID канала.") from exc
+    if REQUIRED_CHANNEL_ID >= 0:
+        raise ValueError("REQUIRED_CHANNEL_ID должен быть отрицательным ID канала.")
+    if not REQUIRED_CHANNEL_URL:
+        raise ValueError("REQUIRED_CHANNEL_URL обязателен, если включена проверка подписки.")
+
+
+def _parse_int_set_env(name: str) -> frozenset[int]:
+    """Разбирает список числовых Telegram ID, разделённых запятыми."""
+    result: set[int] = set()
+    for item in os.getenv(name, "").split(","):
+        value = item.strip()
+        if not value:
+            continue
+        try:
+            parsed = int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} должен содержать числовые Telegram ID через запятую."
+            ) from exc
+        if parsed == 0:
+            raise ValueError(f"{name} не должен содержать Telegram ID равный нулю.")
+        result.add(parsed)
+    return frozenset(result)
+
+
+def _parse_silent_chat_ids() -> frozenset[int]:
+    """Объединяет настроенные служебные чаты с административной группой."""
+    chat_ids = set(_parse_int_set_env("SILENT_CHAT_IDS"))
+    if ADMIN_CHAT_ID < 0:
+        chat_ids.add(ADMIN_CHAT_ID)
+    return frozenset(chat_ids)
 
 
 def _parse_admin_ids() -> frozenset[int]:
@@ -70,8 +109,9 @@ def _parse_admin_ids() -> frozenset[int]:
 
 
 ADMIN_IDS = _parse_admin_ids()
+SILENT_CHAT_IDS = _parse_silent_chat_ids()
 
-# Explicit pyTelegramBotAPI handler-pool size; keep dispatch threads predictable.
+# Явный размер пула обработчиков pyTelegramBotAPI для предсказуемой нагрузки.
 TELEGRAM_NUM_THREADS = _get_positive_int_env("TELEGRAM_NUM_THREADS", 8)
 
 
@@ -81,8 +121,8 @@ GROQ_CLASSIFIER_MODEL = "openai/gpt-oss-20b"
 GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 GROQ_WHISPER_MODEL = "whisper-large-v3"
 
-# Groq organization limits supplied for the current plan. Each model has an
-# independent budget; all values can be overridden without changing code.
+# Лимиты организации Groq для текущего тарифа. Для каждой модели действует
+# отдельный бюджет; значения можно переопределить через переменные окружения.
 GROQ_CHAT_RPM = int(os.getenv("GROQ_CHAT_RPM", "30"))
 GROQ_CHAT_RPD = int(os.getenv("GROQ_CHAT_RPD", "1000"))
 GROQ_CHAT_TPM = int(os.getenv("GROQ_CHAT_TPM", "8000"))
@@ -108,8 +148,8 @@ GROQ_WHISPER_AUDIO_SECONDS_PER_DAY = int(
 )
 GROQ_QUOTA_SAFETY_MARGIN = float(os.getenv("GROQ_QUOTA_SAFETY_MARGIN", "0.9"))
 
-# User-facing request throttling is independent from Groq organization quotas.
-# Per-user rolling 60-second request limits; external Groq quotas are separate.
+# Ограничения пользовательских запросов независимы от квот организации Groq.
+# Скользящие 60-секундные лимиты на пользователя; квоты Groq учитываются отдельно.
 REQUEST_GUARD_REQUESTS_PER_MINUTE = int(
     os.getenv("REQUEST_GUARD_REQUESTS_PER_MINUTE", "100")
 )
@@ -118,7 +158,7 @@ REQUEST_GUARD_TEXT_RPM = int(os.getenv("REQUEST_GUARD_TEXT_RPM", "5"))
 REQUEST_GUARD_VOICE_RPM = int(os.getenv("REQUEST_GUARD_VOICE_RPM", "5"))
 REQUEST_GUARD_PHOTO_RPM = int(os.getenv("REQUEST_GUARD_PHOTO_RPM", "3"))
 REQUEST_GUARD_MUSIC_RPM = int(os.getenv("REQUEST_GUARD_MUSIC_RPM", "9"))
-# Search is a subset of the shared music budget.
+# Поиск использует часть общего лимита музыкальных запросов.
 REQUEST_GUARD_MUSIC_SEARCH_RPM = int(os.getenv("REQUEST_GUARD_MUSIC_SEARCH_RPM", "3"))
 REQUEST_GUARD_TOP10_RPM = REQUEST_GUARD_MUSIC_RPM
 REQUEST_GUARD_STICKER_RPM = int(os.getenv("REQUEST_GUARD_STICKER_RPM", "6"))
@@ -132,9 +172,9 @@ MAX_HISTORY_MESSAGES = 30
 MAX_HISTORY_CONTEXT_MESSAGES = int(os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "10"))
 MAX_HISTORY_CONTEXT_CHARS = int(os.getenv("MAX_HISTORY_CONTEXT_CHARS", "6000"))
 MAX_VOICE_DURATION = 60
-# Keep headroom below Telegram's 50 MB cloud Bot API upload ceiling.
+# Оставляет запас относительно ограничения Telegram Bot API на загрузку 50 MiB.
 MAX_AUDIO_UPLOAD_BYTES = 49 * 1024 * 1024
-# Bound source downloads even when yt-dlp cannot determine their size in advance.
+# Ограничивает загрузку источника, даже если yt-dlp не может заранее определить размер.
 MAX_AUDIO_SOURCE_BYTES = 150 * 1024 * 1024
 MAX_AI_RESPONSE_TOKENS = int(os.getenv("MAX_AI_RESPONSE_TOKENS", "4000"))
 GROQ_MIN_COMPLETION_TOKENS = int(
@@ -152,7 +192,7 @@ DATABASE_PATH = DATA_DIR / "neurovia.sqlite3"
 LOG_DIR = BASE_DIR / "logs"
 TEMP_DIR = BASE_DIR / "temp"
 
-# Music metadata/search cache: disk-backed SQLite plus a small in-memory LRU.
+# Кэш музыкальных метаданных и поиска: SQLite на диске и небольшой LRU в памяти.
 MUSIC_CACHE_DB_PATH = DATA_DIR / "music_cache.sqlite3"
 MUSIC_CACHE_ENABLED = os.getenv("MUSIC_CACHE_ENABLED", "true").strip().lower() not in {
     "0", "false", "no", "off",

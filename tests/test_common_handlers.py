@@ -21,6 +21,24 @@ class FakeThread:
         return None
 
 
+def test_anonymous_telegram_senders_have_no_human_actor_id():
+    anonymous_bot = SimpleNamespace(
+        id=1087968824,
+        username="GroupAnonymousBot",
+    )
+    assert common.get_message_actor_id(SimpleNamespace(from_user=anonymous_bot)) is None
+
+    sender_chat_message = SimpleNamespace(
+        from_user=SimpleNamespace(id=123, username="real_admin"),
+        sender_chat=SimpleNamespace(id=-100123),
+    )
+    assert common.get_message_actor_id(sender_chat_message) is None
+
+    assert common.get_message_actor_id(
+        SimpleNamespace(from_user=SimpleNamespace(id=456, username="alice"))
+    ) == 456
+
+
 def test_music_search_transfers_existing_request_guard_reservation(monkeypatch):
     guard = RequestGuard(
         requests_per_minute=2,
