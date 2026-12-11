@@ -1,0 +1,380 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+from storage.sqlite_moderation_store import SQLiteModerationStore
+
+def make_store(tmp_path):
+    return SQLiteModerationStore(tmp_path / "moderation.sqlite3")
+
+def test_rejections_are_diagnostic_only_and_never_create_sanctions(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    results = [
+        store.record_rejection(
+            123,
+            category="text" if index == 0 else "photo",
+            reason="rate_limit",
+            username="tester",
+            now=now,
+        )
+        for index in range(10)
+    ]
+
+    assert results[0]["status"] == "warning"
+    assert results[0]["warning"] is True
+    assert all(item["status"] == "aggregated" for item in results[1:])
+    assert results[-1]["recent_rejection_count"] == 10
+    assert results[-1]["category_counts"] == {"text": 1, "photo": 9}
+    summary = store.get_user_summary(123, now=now)
+    assert summary["mute_count_24h"] == 0
+    assert summary["rejected_messages_24h"] == 10
+
+
+def test_rejection_diagnostics_use_a_rolling_sixty_second_window(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    results = [
+        store.record_rejection(
+            123,
+            category="text",
+            reason="rate_limit",
+            now=start + timedelta(seconds=seconds),
+        )
+        for seconds in (0, 59, 118, 177, 236, 295)
+    ]
+
+    assert results[0]["status"] == "warning"
+    assert results[1]["escalation_warning"] is True
+    assert all(item["status"] == "aggregated" for item in results[2:])
+    assert store.get_user_summary(
+        123, now=start + timedelta(seconds=295)
+    )["mute_count_24h"] == 0
+
+
+def test_new_rejection_episode_starts_after_sixty_seconds(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for _ in range(5):
+        store.record_rejection(
+            777, category="text", reason="rate_limit", now=start
+        )
+
+    next_episode = store.record_rejection(
+        777,
+        category="help",
+        reason="action_rate_limit",
+        now=start + timedelta(seconds=60),
+    )
+    assert next_episode["status"] == "warning"
+    assert next_episode["rejected_count"] == 1
+
+
+def test_concurrent_rejections_only_update_diagnostics(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(
+            executor.map(
+                lambda _: store.record_rejection(
+                    123,
+                    category="sticker",
+                    reason="category_cooldown",
+                    now=now,
+                ),
+                range(10),
+            )
+        )
+
+    assert sum(item["status"] == "warning" for item in results) == 1
+    assert sum(item["status"] == "aggregated" for item in results) == 9
+    with store._connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM moderation_mutes WHERE user_id = ?",
+            (123,),
+        ).fetchone()[0] == 0
+
+
+def test_permanent_block_and_unblock_are_persistent(tmp_path):
+    path = tmp_path / "moderation.sqlite3"
+    store = SQLiteModerationStore(path)
+    store.set_blocked(123, True, admin_id=999)
+
+    reopened = SQLiteModerationStore(path)
+    assert reopened.check_access(123)["status"] == "blocked"
+
+    reopened.set_blocked(123, False, admin_id=999)
+    assert reopened.check_access(123)["status"] == "allowed"
+
+
+def test_reset_clears_mute_escalation_count_without_deleting_mute_history(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for index in range(11):
+        store.record_incoming_attempt(
+            654, attempt_key=f"reset:{index}", now=now + timedelta(seconds=index)
+        )
+
+    before = store.get_user_summary(654, now=now + timedelta(seconds=10))
+    assert before["mute_count_24h"] == 1
+
+    store.reset_escalation_counter(654, now=now + timedelta(minutes=6))
+    after = store.get_user_summary(654, now=now + timedelta(minutes=6))
+
+    assert after["mute_count_24h"] == 0
+    assert after["rejected_messages_24h"] == 0
+    with store._connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM moderation_mutes WHERE user_id = ?",
+            (654,),
+        ).fetchone()[0] == 2
+
+
+def test_action_activity_uses_rolling_limit_and_keeps_24h_aggregate(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    first = store.record_activity(
+        321, action="help", limit=5, username="helper",
+        first_name="Test", last_name="Person", now=now,
+    )
+    second = [
+        store.record_activity(321, action="help", limit=5, now=now + timedelta(seconds=i))
+        for i in range(1, 6)
+    ]
+
+    assert first["allowed"] is True
+    assert first["warning"] is False
+    assert second[1]["warning"] is True
+    assert second[-1]["allowed"] is False
+    summary = store.get_user_summary(321, now=now + timedelta(seconds=5))
+    assert summary["username"] == "helper"
+    assert summary["first_name"] == "Test"
+    assert summary["last_name"] == "Person"
+    assert summary["activity_24h"]["help"] == 6
+
+
+def test_admin_can_unmute_without_clearing_permanent_block(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for index in range(11):
+        store.record_incoming_attempt(
+            654, attempt_key=f"unmute:{index}", now=now + timedelta(seconds=index)
+        )
+    store.set_blocked(654, True, admin_id=999, now=now)
+
+    assert store.unmute_user(654, admin_id=999, now=now + timedelta(seconds=1)) is True
+    assert store.check_access(654, now=now + timedelta(seconds=2))["status"] == "blocked"
+    actions = store.get_user_summary(654, now=now + timedelta(seconds=2))["admin_actions_24h"]
+    assert [item["action"] for item in actions] == ["unmute", "block"]
+
+
+
+def test_rejection_at_exactly_sixty_seconds_starts_a_new_episode(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for _ in range(5):
+        store.record_rejection(
+            777, category="text", reason="rate_limit", now=start
+        )
+
+    next_episode = store.record_rejection(
+        777, category="help", reason="action_rate_limit",
+        now=start + timedelta(seconds=60),
+    )
+    assert next_episode["status"] == "warning"
+    assert next_episode["rejected_count"] == 1
+
+
+def test_incoming_attempts_warn_on_eight_and_mute_on_eleven_survive_restart(tmp_path):
+    path = tmp_path / "moderation.sqlite3"
+    store = SQLiteModerationStore(path)
+    start = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    results = [
+        store.record_incoming_attempt(888, attempt_key=f"m:{i}", now=start + timedelta(seconds=i))
+        for i in range(1, 12)
+    ]
+    assert all(item["status"] == "allowed" for item in results[:7])
+    assert results[7]["status"] == "warn_8"
+    assert results[8]["status"] == "allowed"
+    assert results[9]["status"] == "short_muted"
+    assert results[9]["mute_seconds"] == 60
+    assert results[10]["status"] == "long_muted"
+    assert results[10]["mute_seconds"] == 300
+    assert results[10]["mute_until"] == (start + timedelta(seconds=311)).isoformat(timespec="microseconds")
+
+    reopened = SQLiteModerationStore(path)
+    later = reopened.record_incoming_attempt(
+        888, attempt_key="m:12", now=start + timedelta(seconds=12)
+    )
+    assert later["status"] == "muted"
+    assert later["mute_until"] == results[10]["mute_until"]
+
+
+def test_incoming_attempt_duplicate_key_does_not_advance_window(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    first = store.record_incoming_attempt(889, attempt_key="message:1", now=now)
+    duplicate = store.record_incoming_attempt(
+        889, attempt_key="message:1", now=now + timedelta(seconds=1)
+    )
+
+    assert first["count_60s"] == 1
+    assert duplicate["status"] == "duplicate"
+    assert duplicate["count_60s"] == 1
+
+
+def test_only_eleven_total_attempts_create_a_five_minute_mute(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for i in range(11):
+        store.record_incoming_attempt(
+            890, attempt_key=f"short:{i}", now=now + timedelta(seconds=i)
+        )
+
+    summary = store.get_user_summary(890, now=now + timedelta(seconds=10))
+    assert summary["mute_count_24h"] == 1
+
+
+def test_list_blocked_users_is_paginated_and_returns_profile_fields(tmp_path):
+    store = make_store(tmp_path)
+    store.set_blocked(101, True, admin_id=900)
+    store.set_blocked(102, True, admin_id=900)
+    store.set_blocked(103, False, admin_id=900)
+
+    first_page = store.list_blocked_users(limit=1, offset=0)
+    second_page = store.list_blocked_users(limit=1, offset=1)
+
+    assert len(first_page) == len(second_page) == 1
+    assert first_page[0]["user_id"] != second_page[0]["user_id"]
+    assert first_page[0]["blocked_by"] == 900
+    assert all(item["user_id"] != 103 for item in first_page + second_page)
+
+
+def test_block_timestamp_and_actor_are_exposed_in_user_summary(tmp_path):
+    store = make_store(tmp_path)
+    blocked_at = datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc)
+    store.set_blocked(123, True, admin_id=900, now=blocked_at)
+
+    summary = store.get_user_summary(123, now=blocked_at)
+
+    assert summary["is_blocked"] is True
+    assert summary["blocked_at"] == blocked_at.isoformat(timespec="microseconds")
+    assert summary["blocked_by"] == 900
+
+
+def test_recent_users_count_and_offset_preserve_priority_order(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc)
+    for user_id in (101, 102, 103):
+        store.record_activity(
+            user_id, action="help", limit=10, first_name=f"User{user_id}", now=now
+        )
+
+    assert store.count_recent_users(now=now) == 3
+    page = store.list_recent_users(limit=2, offset=1, now=now)
+    assert len(page) == 2
+    assert {item["user_id"] for item in page}.issubset({101, 102, 103})
+
+def test_active_five_minute_mute_suppresses_later_thresholds_and_preserves_expiry(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    results = [
+        store.record_incoming_attempt(
+            891,
+            attempt_key=f"initial:{i}",
+            now=start + timedelta(seconds=i),
+        )
+        for i in range(1, 12)
+    ]
+    assert results[7]["status"] == "warn_8"
+    assert results[10]["status"] == "long_muted"
+    original_mute_until = results[10]["mute_until"]
+
+    later_attempts = [
+        store.record_incoming_attempt(
+            891,
+            attempt_key=f"during-long-mute:{i}",
+            now=start + timedelta(seconds=70 + i),
+        )
+        for i in range(1, 7)
+    ]
+
+    assert all(item["status"] == "muted" for item in later_attempts)
+    assert all(item["mute_until"] == original_mute_until for item in later_attempts)
+
+    with store._connection() as connection:
+        mutes = connection.execute(
+            "SELECT mute_seconds, mute_until FROM moderation_mutes "
+            "WHERE user_id = ? ORDER BY id",
+            (891,),
+        ).fetchall()
+    assert [(row["mute_seconds"], row["mute_until"]) for row in mutes] == [
+        (60, results[9]["mute_until"]),
+        (300, original_mute_until),
+    ]
+
+
+def test_action_limit_creates_short_mute_then_escalates_on_next_attempt(tmp_path):
+    path = tmp_path / "moderation.sqlite3"
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    for index in range(3):
+        result = store.record_activity(
+            4321, action="help", limit=3, warning_at=2,
+            enforce_mute=True, now=now + timedelta(seconds=index),
+        )
+        assert result["allowed"] is True
+
+    warning = store.record_activity(
+        4321, action="help", limit=3, warning_at=2,
+        enforce_mute=True, now=now + timedelta(seconds=3),
+    )
+    assert warning["status"] == "short_muted"
+    assert warning["mute_seconds"] == 60
+
+    escalated = store.record_activity(
+        4321, action="help", limit=3, warning_at=2,
+        enforce_mute=True, now=now + timedelta(seconds=4),
+    )
+    assert escalated["status"] == "long_muted"
+    assert escalated["mute_seconds"] == 300
+
+    reopened = SQLiteModerationStore(path)
+    assert reopened.check_access(4321, now=now + timedelta(seconds=5))["status"] == "muted"
+
+
+
+def test_concurrent_muted_access_checks_preserve_every_rejection_counter(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    for index in range(11):
+        result = store.record_incoming_attempt(
+            992, attempt_key=f"mute-seed:{index}", now=now
+        )
+    assert result["status"] == "long_muted"
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        results = list(
+            executor.map(
+                lambda _: store.check_access(
+                    992, now=now + timedelta(seconds=1)
+                ),
+                range(48),
+            )
+        )
+
+    assert all(item["status"] == "muted" for item in results)
+    with store._connection() as connection:
+        rejected = connection.execute(
+            "SELECT rejected_during_mute FROM moderation_mutes "
+            "WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (992,),
+        ).fetchone()[0]
+    assert rejected == 48

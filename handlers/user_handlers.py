@@ -1,0 +1,398 @@
+
+import logging
+import random
+
+from collections.abc import Callable
+from telebot import types
+
+import config
+from handlers.common import log_incoming, process_ai_message
+from handlers.keyboards import (
+    HELP_BUTTON,
+    JOKE_BUTTON,
+    RESET_HISTORY_BUTTON,
+    build_main_keyboard,
+)
+from prompts.content import JOKE_TOPICS
+from services.mode_manager import ModeManager
+
+
+logger = logging.getLogger(__name__)
+user_logger = logging.getLogger("neurovia.user")
+
+
+def _user_label(user) -> str:
+    """Формирует описание пользователя с доступными данными Telegram."""
+
+    if user is None:
+        return "Неизвестный пользователь"
+
+    parts = []
+
+    full_name = " ".join(
+        value
+        for value in (
+            getattr(user, "first_name", None),
+            getattr(user, "last_name", None),
+        )
+        if value
+    )
+    if full_name:
+        parts.append(f"Имя: {full_name}")
+
+    username = getattr(user, "username", None)
+    if username:
+        parts.append(f"Username: @{username}")
+
+    user_id = getattr(user, "id", None)
+    if user_id is not None:
+        parts.append(f"ID: {user_id}")
+    return " | ".join(parts)
+
+
+def _valid_actor_id(value) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value > 0
+    )
+
+
+def _clear_input_mode(music_pending: ModeManager, chat_id: int, actor_id) -> None:
+    """Clear only the sender's pending input mode, including anonymous scope."""
+    scope_actor_id = actor_id if _valid_actor_id(actor_id) else 0
+    music_pending.pop((chat_id, scope_actor_id), None)
+
+
+def register_user_handlers(
+    bot,
+    ai_service,
+    user_repository,
+    music_pending: ModeManager,
+    music_service=None,
+    cancel_music_search: Callable[..., None] | None = None,
+    cancel_popular_search: Callable[..., None] | None = None,
+    on_music_search=None,
+    request_guard=None,
+) -> None:
+    """Регистрирует пользовательские команды и обработчики."""
+
+    # Команда /start.
+    @bot.message_handler(commands=["start"])
+    def send_welcome(message):
+        user = getattr(message, "from_user", None)
+        actor_id = getattr(user, "id", None)
+        _clear_input_mode(music_pending, message.chat.id, actor_id)
+        if _valid_actor_id(actor_id):
+            if cancel_music_search is not None:
+                cancel_music_search(message.chat.id, actor_id=actor_id)
+            if cancel_popular_search is not None:
+                cancel_popular_search(
+                    chat_id=message.chat.id,
+                    actor_id=actor_id,
+                )
+
+        if user is None or not _valid_actor_id(actor_id):
+            user_logger.info(log_incoming(message, "команду /start"))
+            bot.reply_to(
+                message,
+                "Привет! не стоило тебе этого делать...",
+                reply_markup=build_main_keyboard(message.chat.id),
+            )
+            return
+
+        user_id = str(actor_id)
+        status, updated = user_repository.register_start(user_id)
+
+        if status == "new":
+            welcome_text = "Привет! не стоило тебе этого делать..."
+        elif status == "recent":
+            welcome_text = "Пиши по делу..."
+        else:
+            welcome_text = (
+                "С возвращением! 👋 Рад снова тебя видеть. "
+                f"Ты заходил уже {updated.get('start_count', 1)} раз. "
+                "Что будем делать?"
+            )
+
+        user_logger.info(
+            log_incoming(message, "команду /start")
+        )
+
+        markup = build_main_keyboard(message.chat.id)
+
+        bot.reply_to(
+            message,
+            welcome_text,
+            reply_markup=markup,
+        )
+
+    # Кнопка помощи.
+    @bot.message_handler(commands=["help"])
+    @bot.message_handler(
+        func=lambda message: message.text in {HELP_BUTTON, "Помощь"}
+    )
+    def help_button(message):
+        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        _clear_input_mode(music_pending, message.chat.id, actor_id)
+        if _valid_actor_id(actor_id) and cancel_popular_search is not None:
+            cancel_popular_search(chat_id=message.chat.id, actor_id=actor_id)
+        user_logger.info(
+            log_incoming(
+                message,
+                "нажатие кнопки «Возможности»",
+            )
+        )
+
+        help_text = (
+            "<b>✨ NEUROVIA · ВОЗМОЖНОСТИ</b>\n\n"
+            "<b>💬 Общение</b>\n"
+            "Вопросы, обучение, программирование и идеи.\n\n"
+            "<b>🎵 Музыка</b>\n"
+            "• Поиск и скачивание песен.\n"
+            "• Полный текст и продолжение песни.\n"
+            "• Популярные песни исполнителей.\n\n"
+            "<b>🎧 Медиа</b>\n"
+            "• Голос: распознавание музыки или речи.\n"
+            "• Фото: чтение текста и описание изображения.\n"
+            "• Стикеры: распознавание эмоции и действия.\n\n"
+            "<b>⌨️ Команды</b>\n"
+            "<code>/start</code> · главное меню\n"
+            "<code>/reset</code> · полностью очистить память диалога\n"
+            "<code>/cancel</code> · отменить музыку\n\n"
+            "Нажми кнопку или просто напиши сообщение."
+        )
+        bot.reply_to(
+            message,
+            help_text,
+            parse_mode="HTML",
+            reply_markup=build_main_keyboard(message.chat.id),
+        )
+
+    # Кнопка генерации шутки.
+    @bot.message_handler(
+        func=lambda message: message.text in {JOKE_BUTTON, "Расскажи шутку"}
+    )
+    def joke_button(message):
+        chat_id = message.chat.id
+        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        _clear_input_mode(music_pending, chat_id, actor_id)
+        if _valid_actor_id(actor_id) and cancel_popular_search is not None:
+            cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
+        topic = random.choice(JOKE_TOPICS)
+
+        try:
+            recent_jokes = [
+                item["content"]
+                for item in ai_service.history.get(chat_id)
+                if item.get("role") == "assistant"
+            ][-3:]
+
+        except Exception:
+            logger.exception(
+                "Не удалось получить предыдущие шутки чата %s.",
+                chat_id,
+            )
+            recent_jokes = []
+
+        prompt = f"Расскажи шутку на тему: {topic}."
+
+        if recent_jokes:
+            prompt += (
+                " Не повторяй недавние шутки:\n"
+                + "\n".join(recent_jokes)
+            )
+
+        process_ai_message(
+            bot,
+            ai_service,
+            chat_id,
+            prompt,
+            on_music_search=on_music_search,
+            force_role="comedian",
+            request_guard=request_guard,
+            actor_id=getattr(message.from_user, "id", None),
+            actor_name=(
+                getattr(message.from_user, "first_name", None)
+                or getattr(message.from_user, "username", None)
+            ),
+            on_admitted=lambda: user_logger.info(
+                log_incoming(message, "нажатие кнопки «Расскажи шутку»")
+            ),
+        )
+
+    # Сброс памяти.
+    @bot.message_handler(
+        func=lambda message: message.text in {RESET_HISTORY_BUTTON, "Сбросить память"}
+    )
+    @bot.message_handler(commands=["reset"])
+    def reset_memory(message):
+        chat_id = message.chat.id
+        actor_id = getattr(getattr(message, "from_user", None), "id", None)
+        _clear_input_mode(music_pending, chat_id, actor_id)
+
+        user_logger.info(
+            log_incoming(
+                message,
+                "команду /reset или кнопку сброса памяти",
+            )
+        )
+
+        if not _valid_actor_id(actor_id):
+            bot.reply_to(
+                message,
+                "Не удалось определить пользователя Telegram. История и музыкальные сессии не изменены.",
+            )
+            return
+
+        scope_key = (chat_id, actor_id)
+
+        if cancel_music_search is not None:
+            cancel_music_search(chat_id, actor_id=actor_id)
+        if cancel_popular_search is not None:
+            cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
+
+        ai_service.reset_history(chat_id, actor_id)
+
+        reset_message = "🧹 Память диалога полностью очищена!"
+        if chat_id < 0 and isinstance(actor_id, int) and actor_id > 0:
+            reset_message = (
+                "🧹 Твои сообщения и ответы удалены из истории. "
+                "Общая память группы и переписка остальных участников сохранены. "
+                "Старые записи без автора оставить пришлось — их нельзя безопасно отнести к конкретному человеку."
+            )
+
+        bot.reply_to(
+            message,
+            reset_message,
+        )
+
+        if message.text and message.text.split("@")[0] == "/reset":
+            try:
+                bot.delete_message(
+                    chat_id,
+                    message.message_id,
+                )
+            except Exception:
+                logger.debug(
+                    "Не удалось удалить команду /reset в чате %s.",
+                    chat_id,
+                )
+
+    # Изменение статуса бота пользователем.
+    @bot.my_chat_member_handler()
+    def handle_my_chat_member(
+        update: types.ChatMemberUpdated,
+    ):
+        user_info = _user_label(update.from_user)
+
+        if update.new_chat_member.status == "kicked":
+            actor_id = getattr(update.from_user, "id", None)
+            if cancel_music_search is not None:
+                try:
+                    is_group_chat = int(update.chat.id) < 0
+                except (TypeError, ValueError):
+                    is_group_chat = False
+
+                if is_group_chat:
+                    # my_chat_member describes the bot's own membership.
+                    # Once removed, every song-search/download session for
+                    # this group must be invalidated, not just the admin's.
+                    cancel_music_search(update.chat.id)
+                    if cancel_popular_search is not None:
+                        cancel_popular_search(chat_id=update.chat.id)
+                elif _valid_actor_id(actor_id):
+                    cancel_music_search(update.chat.id, actor_id=actor_id)
+                    if cancel_popular_search is not None:
+                        cancel_popular_search(
+                            chat_id=update.chat.id,
+                            actor_id=actor_id,
+                        )
+
+            logger.warning(
+                "Пользователь %s заблокировал бота.",
+                user_info,
+            )
+
+            # Уведомляем администратора в Telegram: одной записи в логе
+            # недостаточно, поскольку блокировка может остаться незамеченной.
+            if config.ADMIN_CHAT_ID:
+                try:
+                    bot.send_message(
+                        config.ADMIN_CHAT_ID,
+                        "🚫 Пользователь заблокировал Neurovia.\n"
+                        f"Пользователь: {user_info}\n"
+                        f"Chat ID: {update.chat.id}",
+                    )
+                    logger.info(
+                        "Администратор уведомлён о блокировке бота пользователем %s.",
+                        user_info,
+                    )
+                except Exception as exc:
+                    # Telegram возвращает 403, если сам получатель уведомления
+                    # заблокировал бота. Это ожидаемое ограничение API, а не
+                    # ошибка обработки события блокировки другим пользователем.
+                    error_code = getattr(exc, "error_code", None)
+                    description = str(getattr(exc, "description", exc))
+
+                    if error_code == 403 and "blocked by the user" in description.lower():
+                        logger.warning(
+                            "Не удалось отправить уведомление о блокировке %s: "
+                            "получатель ADMIN_CHAT_ID (%s) заблокировал бота. "
+                            "Проверь ADMIN_CHAT_ID или разблокируй бота в аккаунте администратора.",
+                            user_info,
+                            config.ADMIN_CHAT_ID,
+                        )
+                    else:
+                        logger.exception(
+                            "Не удалось уведомить администратора о блокировке бота пользователем %s.",
+                            user_info,
+                        )
+            else:
+                logger.warning(
+                    "ADMIN_CHAT_ID не настроен: уведомление о блокировке %s не отправлено.",
+                    user_info,
+                )
+
+        elif (
+            update.new_chat_member.status == "member"
+            and update.old_chat_member.status == "kicked"
+        ):
+            logger.info(
+                "Пользователь %s разблокировал бота.",
+                user_info,
+            )
+
+            if config.ADMIN_CHAT_ID:
+                try:
+                    bot.send_message(
+                        config.ADMIN_CHAT_ID,
+                        "✅ Пользователь снова разблокировал Neurovia.\n"
+                        f"Пользователь: {user_info}\n"
+                        f"Chat ID: {update.chat.id}",
+                    )
+                    logger.info(
+                        "Администратор уведомлён о разблокировке бота пользователем %s.",
+                        user_info,
+                    )
+                except Exception as exc:
+                    error_code = getattr(exc, "error_code", None)
+                    description = str(getattr(exc, "description", exc))
+
+                    if error_code == 403 and "blocked by the user" in description.lower():
+                        logger.warning(
+                            "Не удалось отправить уведомление о разблокировке %s: "
+                            "получатель ADMIN_CHAT_ID (%s) заблокировал бота.",
+                            user_info,
+                            config.ADMIN_CHAT_ID,
+                        )
+                    else:
+                        logger.exception(
+                            "Не удалось уведомить администратора о разблокировке бота пользователем %s.",
+                            user_info,
+                        )
+            else:
+                logger.warning(
+                    "ADMIN_CHAT_ID не настроен: уведомление о разблокировке %s не отправлено.",
+                    user_info,
+                )

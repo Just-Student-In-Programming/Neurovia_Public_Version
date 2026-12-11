@@ -1,0 +1,205 @@
+
+# ==========================================
+# PYTHON
+# ==========================================
+
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# Python test / quality caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.tox/
+.nox/
+
+# Coverage reports
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+wheels/
+pip-wheel-metadata/
+
+
+# ==========================================
+# VIRTUAL ENVIRONMENTS
+# ==========================================
+
+.venv/
+venv/
+env/
+ENV/
+
+
+# ==========================================
+# ENVIRONMENT VARIABLES AND SECRETS
+# ==========================================
+
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Local configuration containing credentials
+config.local.py
+settings.local.py
+
+# Credential files
+/secrets/
+storage/secrets/
+
+**/credentials.json
+**/token.json
+**/client_secret*.json
+
+# Private keys and certificates with private material
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+
+
+# ==========================================
+# LOGS
+# ==========================================
+
+*.log
+logs/
+
+
+# ==========================================
+# TEMPORARY FILES
+# ==========================================
+
+/temp/*
+!/temp/.gitkeep
+
+/tmp/
+.cache/
+
+*.tmp
+*.temp
+*.part
+*.download
+*.ytdl
+
+# Runtime temporary data
+/storage/temp/
+storage/cache/
+
+
+# ==========================================
+# LOCAL RUNTIME DATA
+# ==========================================
+
+# Host / process / network metadata
+/storage/security/
+
+# User data in JSON format
+/storage/data/*.json
+
+# SQLite databases
+/storage/data/*.db
+/storage/data/*.db-*
+/storage/data/*.sqlite
+/storage/data/*.sqlite-*
+/storage/data/*.sqlite3
+/storage/data/*.sqlite3-*
+
+
+# ==========================================
+# DOWNLOADED MEDIA
+# ==========================================
+
+/downloads/
+/storage/downloads/
+
+# Downloaded audio
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.ogg
+*.opus
+
+# Downloaded video
+*.mp4
+*.mkv
+*.webm
+
+
+# ==========================================
+# LOCAL BINARIES AND LARGE ARCHIVES
+# ==========================================
+
+# Local executable directory
+/bin/
+
+# Windows / Linux / macOS binaries
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Archives
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+
+# Python wheels
+*.whl
+
+
+# ==========================================
+# NODE.JS AND OTHER TOOLING
+# ==========================================
+
+node_modules/
+bower_components/
+.pnpm-store/
+
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+
+# ==========================================
+# IDE
+# ==========================================
+
+.vscode/
+.idea/
+
+
+# ==========================================
+# OPERATING SYSTEM
+# ==========================================
+
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+
+# ==========================================
+# BACKUPS
+# ==========================================
+
+*.bak
+*.orig
+*.rej

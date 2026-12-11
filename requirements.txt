@@ -1,0 +1,20 @@
+# Telegram и форматирование сообщений
+pyTelegramBotAPI==4.37.1
+telegramify-markdown>=1.0,<2
+
+# Конфигурация и API ИИ
+python-dotenv
+groq
+
+# Музыка, изображения и мультимедиа
+Pillow
+lyricsgenius
+yt-dlp[default]
+shazamio
+ytmusicapi==1.12.1
+
+# Сеть, системные метрики и часовые пояса
+requests>=2.31,<3
+psutil>=5.9,<8
+tzdata>=2024.1
+truststore>=0.10,<1

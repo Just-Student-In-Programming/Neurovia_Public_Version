@@ -1,0 +1,660 @@
+import os
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
+os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
+
+from handlers import music_handlers
+from handlers.keyboards import SYSTEM_REPLY_BUTTONS
+from services.mode_manager import ModeManager
+
+
+class FakeBot:
+    def __init__(self):
+        self.message_handlers = []
+        self.callback_handlers = []
+        self.sent = []
+        self.deleted = []
+        self.answered = []
+        self.answered_details = []
+        self.edited = []
+        self.edited_markup = []
+        self._message_id = 100
+        self.sent_event = threading.Event()
+
+    def message_handler(self, **kwargs):
+        def register(function):
+            self.message_handlers.append((kwargs, function))
+            return function
+        return register
+
+    def callback_query_handler(self, **kwargs):
+        def register(function):
+            self.callback_handlers.append((kwargs, function))
+            return function
+        return register
+
+    def send_message(self, chat_id, text, **kwargs):
+        self._message_id += 1
+        message = SimpleNamespace(message_id=self._message_id)
+        self.sent.append((chat_id, text, kwargs, message))
+        self.sent_event.set()
+        return message
+
+    def delete_message(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+
+    def edit_message_text(self, text, *, chat_id, message_id, **kwargs):
+        self.edited.append((chat_id, message_id, text, kwargs))
+
+    def edit_message_reply_markup(self, *, chat_id, message_id, reply_markup=None):
+        self.edited_markup.append((chat_id, message_id, reply_markup))
+
+    def reply_to(self, message, text, **kwargs):
+        self.sent.append((message.chat.id, text, kwargs, None))
+
+    def answer_callback_query(self, callback_id, **kwargs):
+        self.answered.append(callback_id)
+        self.answered_details.append((callback_id, kwargs))
+
+
+def make_environment(cancel_popular_search=None):
+    bot = FakeBot()
+    pending = ModeManager()
+    lyrics_service = MagicMock()
+    register_music = music_handlers.register_music_handlers(
+        bot,
+        ai_service=MagicMock(),
+        music_service=MagicMock(),
+        lyrics_service=lyrics_service,
+        music_pending=pending,
+        cancel_popular_search=cancel_popular_search,
+    )
+    bot.lyrics_service = lyrics_service
+    show_menu = next(
+        function
+        for options, function in bot.message_handlers
+        if options.get("func") is not None
+        and options["func"](SimpleNamespace(
+            text="🎧 Найти и скачать песню",
+            chat=SimpleNamespace(id=-100123),
+            from_user=SimpleNamespace(id=111),
+        ))
+    )
+    handle_music_callback = next(
+        function
+        for options, function in bot.callback_handlers
+        if options.get("func") is not None
+        and options["func"](SimpleNamespace(data="music_continue"))
+    )
+    return bot, pending, show_menu, handle_music_callback, register_music
+
+
+def make_message(chat_id, user_id):
+    return SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(
+            id=user_id,
+            first_name=f"User {user_id}",
+            last_name=None,
+            username=None,
+        ),
+        text="🎧 Найти и скачать песню",
+    )
+
+
+def make_callback(chat_id, user_id, message_id, action, callback_id):
+    return SimpleNamespace(
+        id=callback_id,
+        data=f"music_{action}",
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=chat_id),
+            message_id=message_id,
+        ),
+        from_user=SimpleNamespace(id=user_id),
+    )
+
+
+def test_group_user_cannot_activate_mode_from_another_users_music_menu(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id = -100123
+    alice_id = 111
+    bob_id = 222
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+
+    show_menu(make_message(chat_id, alice_id))
+    alice_screen = bot.sent[-1][3]
+    alice_continue = make_callback(
+        chat_id,
+        bob_id,
+        alice_screen.message_id,
+        "continue",
+        "bob-foreign-click",
+    )
+
+    handle_callback(alice_continue)
+
+    assert pending.get((chat_id, alice_id)) is None
+    assert pending.get((chat_id, bob_id)) is None
+    assert len(bot.sent) == 1
+    assert bot.answered == ["bob-foreign-click"]
+
+
+def test_stale_music_menu_callback_cannot_change_users_active_mode(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id = -100123
+    alice_id = 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+
+    show_menu(make_message(chat_id, alice_id))
+    old_screen = bot.sent[-1][3]
+
+    handle_callback(make_callback(
+        chat_id,
+        alice_id,
+        old_screen.message_id,
+        "search",
+        "alice-search",
+    ))
+    assert pending.get((chat_id, alice_id)) == "search"
+    current_message_count = len(bot.sent)
+    current_session_id = pending.get_session_id((chat_id, alice_id))
+
+    # Replaying an old menu button must not replace the active search mode.
+    handle_callback(make_callback(
+        chat_id,
+        alice_id,
+        old_screen.message_id,
+        "continue",
+        "alice-stale-continue",
+    ))
+
+    assert pending.get((chat_id, alice_id)) == "search"
+    assert pending.get_session_id((chat_id, alice_id)) == current_session_id
+    assert len(bot.sent) == current_message_count
+    assert bot.answered == ["alice-search", "alice-stale-continue"]
+
+def test_callback_without_telegram_user_id_cannot_activate_anonymous_music_scope(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id = -100123
+    alice_id = 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+
+    show_menu(make_message(chat_id, alice_id))
+    alice_screen = bot.sent[-1][3]
+    anonymous_callback = SimpleNamespace(
+        id="anonymous-callback",
+        data="music_continue",
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=chat_id),
+            message_id=alice_screen.message_id,
+        ),
+        from_user=None,
+    )
+
+    handle_callback(anonymous_callback)
+
+    assert pending.get((chat_id, alice_id)) is None
+    assert pending.get((chat_id, 0)) is None
+    assert len(bot.sent) == 1
+    assert bot.answered == ["anonymous-callback"]
+
+def test_music_callback_filters_ignore_updates_without_callback_data():
+    bot, _pending, _show_menu, _handle_callback, _handlers = make_environment()
+
+    for options, _handler in bot.callback_handlers:
+        predicate = options.get("func")
+        if predicate is not None:
+            assert predicate(SimpleNamespace(data=None)) is False
+
+def test_opening_music_menu_cancels_users_pending_top10_prompt(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    cancel_popular_search = MagicMock()
+    bot, _pending, show_menu, _handle_callback, _ = make_environment(
+        cancel_popular_search=cancel_popular_search,
+    )
+    chat_id = -100123
+    user_id = 111
+
+    show_menu(make_message(chat_id, user_id))
+
+    cancel_popular_search.assert_called_once_with(
+        chat_id=chat_id,
+        actor_id=user_id,
+    )
+
+
+def test_cancel_command_clears_users_pending_top10_prompt():
+    cancel_popular_search = MagicMock()
+    bot, _pending, _show_menu, _handle_callback, _ = make_environment(
+        cancel_popular_search=cancel_popular_search,
+    )
+    cancel_handler = next(
+        function
+        for options, function in bot.message_handlers
+        if options.get("commands") == ["cancel"]
+    )
+    message = make_message(-100123, 111)
+    message.message_id = 88
+    message.date = None
+    message.caption = None
+    message.text = "/cancel"
+
+    cancel_handler(message)
+
+    cancel_popular_search.assert_called_once_with(
+        chat_id=-100123,
+        actor_id=111,
+    )
+
+
+
+
+def test_music_menu_has_exactly_three_requested_actions(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    bot, _pending, show_menu, _handle_callback, _ = make_environment()
+    show_menu(make_message(-100123, 111))
+    markup = bot.sent[-1][2]["reply_markup"]
+    labels = [button.text for row in markup.keyboard for button in row]
+    callbacks = [button.callback_data for row in markup.keyboard for button in row]
+    assert labels == ["🎧 Найти и скачать песню", "📖 Получить весь текст песни", "🎵 Продолжить песню"]
+    assert callbacks == ["music_search", "music_lyrics", "music_continue"]
+
+
+def test_lyrics_pages_prefer_paragraph_and_line_boundaries():
+    text = ("Куплет первая строка.\nКуплет вторая строка.\n\n"
+            "Припев первая строка.\nПрипев вторая строка.")
+    pages = music_handlers.split_lyrics_pages(text, max_chars=48)
+    assert pages == [
+        "Куплет первая строка.\nКуплет вторая строка.",
+        "Припев первая строка.\nПрипев вторая строка.",
+    ]
+
+
+def test_lyrics_pages_split_oversized_lines_without_losing_words():
+    text = " ".join(f"слово{index}" for index in range(80))
+    pages = music_handlers.split_lyrics_pages(text, max_chars=40)
+    assert len(pages) > 1
+    assert all(len(page) <= 40 for page in pages)
+    assert " ".join(pages).replace("\n\n", " ").split() == text.split()
+
+
+def test_lyrics_pages_include_page_counter():
+    pages = music_handlers.split_lyrics_pages("Первый куплет.\n\nПрипев.", max_chars=12)
+    assert music_handlers.format_lyrics_page(pages, 0).startswith(
+        f"📖 Текст · Страница 1/{len(pages)}"
+    )
+
+
+
+def test_lrclib_text_is_paginated_and_navigation_edits_the_same_message(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "lyrics", "open-lyrics"
+    ))
+    assert pending.get((chat_id, user_id)) == "lyrics"
+
+    text = ("Куплет " + "слово " * 600 + "\n\n"
+            "Припев " + "припев " * 600)
+    bot.lyrics_service.find_lyrics_record.return_value = {
+        "id": 777,
+        "trackName": "Тестовая песня",
+        "artistName": "Тестовый исполнитель",
+        "plainLyrics": text,
+        "syncedLyrics": None,
+        "_query_terms": {"lyric_fragment": None},
+    }
+    bot.lyrics_service._plain_lyrics.side_effect = lambda record: record["plainLyrics"]
+
+    receive_text = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receive_text(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Тестовый исполнитель Тестовая песня",
+    ))
+    # Input mode is consumed synchronously; the worker remains independent.
+    assert pending.get((chat_id, user_id)) is None
+
+    # The worker appends the outgoing message before show_music_screen()
+    # stores its ID/state. Wait for the success log emitted after that state
+    # transition, not merely for FakeBot.send_message() to be called.
+    deadline = time.monotonic() + 3
+    success_marker = "action=lyrics_lookup status=success"
+    while success_marker not in caplog.text and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert success_marker in caplog.text, "LRCLIB lookup worker did not finish successfully"
+    page_entry = next(
+        (item for item in reversed(bot.sent) if "Страница 1/" in item[1]),
+        None,
+    )
+    assert page_entry is not None
+    page_message = page_entry[3]
+    markup = page_entry[2]["reply_markup"]
+    next_callback = next(
+        button.callback_data
+        for row in markup.keyboard
+        for button in row
+        if "lyrics_page_" in button.callback_data
+    )
+    assert next_callback == "music_lyrics_page_777_1_111"
+
+    handle_callback(make_callback(
+        chat_id, user_id, page_message.message_id,
+        next_callback.removeprefix("music_"), "next-page"
+    ))
+
+    assert len(bot.edited) == 1
+    assert bot.edited[0][0:2] == (chat_id, page_message.message_id)
+    assert "Страница 2/" in bot.edited[0][2]
+
+    # A subsequent text-based continuation must start after the page selected
+    # with inline navigation, not from the previously stored page zero.
+    pending.set((chat_id, user_id), "continue")
+    receive_text(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="дальше",
+    ))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if any("Страница 3/" in item[1] for item in bot.sent):
+            break
+        time.sleep(0.01)
+    assert any("Страница 3/" in item[1] for item in bot.sent)
+    assert pending.get((chat_id, user_id)) == "continue"
+    assert "action=lyrics_page" in caplog.text
+    assert "status=success" in caplog.text
+
+
+def test_lrclib_failed_lookup_is_logged_for_user_and_technical_logs(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    caplog.set_level(logging.INFO)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "lyrics", "open-lyrics-fail"
+    ))
+    bot.lyrics_service.find_lyrics_record.return_value = None
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receiver(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Несуществующая песня Neurovia",
+    ))
+    assert pending.get((chat_id, user_id)) is None
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if any("Не удалось найти текст песни" in item[1] for item in bot.sent):
+            break
+        time.sleep(0.02)
+
+    assert any("Не удалось найти текст песни" in item[1] for item in bot.sent)
+    assert "action=запрос текста песни" in caplog.text
+    assert "action=lyrics_lookup" in caplog.text
+    assert "status=not_found" in caplog.text
+    assert "reason=no_confident_lyrics_match" in caplog.text
+    assert "[MUSIC][LYRICS]" in caplog.text
+
+
+def test_lrclib_continue_button_logs_attempt_and_success(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "continue", "open-continue"
+    ))
+
+    text = "Куплет " + "слово " * 260
+    bot.lyrics_service.find_lyrics_record.return_value = {
+        "id": 778,
+        "trackName": "Песня для продолжения",
+        "artistName": "Исполнитель",
+        "plainLyrics": text,
+        "_query_terms": {"lyric_fragment": None},
+    }
+    bot.lyrics_service._plain_lyrics.side_effect = lambda record: record["plainLyrics"]
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receiver(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Исполнитель Песня для продолжения",
+    ))
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if any("Страница 1/" in item[1] for item in bot.sent):
+            break
+        time.sleep(0.02)
+
+    page_item = next(item for item in reversed(bot.sent) if "Страница 1/" in item[1])
+    continue_callback = next(
+        button.callback_data
+        for row in page_item[2]["reply_markup"].keyboard
+        for button in row
+        if "lyrics_continue_" in button.callback_data
+    )
+    handle_callback(make_callback(
+        chat_id, user_id, page_item[3].message_id,
+        continue_callback.removeprefix("music_"), "continue-page",
+    ))
+
+    assert len(bot.edited) == 1
+    assert "Страница 2/" in bot.edited[0][2]
+    assert "action=lyrics_continue_lookup" in caplog.text
+    assert "action=lyrics_continue" in caplog.text
+    assert "status=success" in caplog.text
+
+
+def test_lyrics_input_handler_does_not_capture_commands_or_reply_buttons(monkeypatch):
+    bot, pending, show_menu, _handle_callback, _ = make_environment()
+    show_menu(make_message(-100123, 111))
+    pending.set((-100123, 111), "lyrics")
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    predicate = next(
+        options["func"] for options, function in bot.message_handlers
+        if function is receiver
+    )
+    chat = SimpleNamespace(id=-100123)
+    actor = SimpleNamespace(id=111)
+
+    for text in {"/cancel", "/start", "/help", "/reset", "/music"} | SYSTEM_REPLY_BUTTONS:
+        assert predicate(SimpleNamespace(chat=chat, from_user=actor, text=text)) is False
+
+    assert predicate(SimpleNamespace(
+        chat=chat, from_user=actor, text="Ищу эту песню"
+    )) is True
+
+
+def test_lyrics_mode_is_scoped_to_the_requesting_group_member(monkeypatch):
+    bot, pending, show_menu, _handle_callback, _ = make_environment()
+    chat_id, alice_id, bob_id = -100123, 111, 222
+    pending.set((chat_id, alice_id), "lyrics")
+    pending.set((chat_id, bob_id), "lyrics")
+    bot.lyrics_service.find_lyrics_record.return_value = None
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+
+    receiver(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=alice_id),
+        text="Несуществующая песня",
+    ))
+
+    assert pending.get((chat_id, alice_id)) is None
+    assert pending.get((chat_id, bob_id)) == "lyrics"
+
+
+def _deliver_test_lyrics(bot, pending, show_menu, handle_callback, chat_id, user_id):
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "lyrics", "open-lyrics-ux"
+    ))
+    text = "Куплет " + "слово " * 220 + "\\n\\nПрипев " + "припев " * 220
+    bot.lyrics_service.find_lyrics_record.return_value = {
+        "id": 777,
+        "trackName": "Тестовая песня",
+        "artistName": "Тестовый исполнитель",
+        "plainLyrics": text,
+        "_query_terms": {"lyric_fragment": None},
+    }
+    bot.lyrics_service._plain_lyrics.side_effect = lambda record: record["plainLyrics"]
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receiver(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Тестовый исполнитель Тестовая песня",
+    ))
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not any(
+        "Страница 1/" in item[1] for item in bot.sent
+    ):
+        time.sleep(0.01)
+    return next(item for item in reversed(bot.sent) if "Страница 1/" in item[1])
+
+
+def test_old_lyrics_pagination_survives_menu_and_new_search(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+    page_entry = _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    source_message = page_entry[3]
+    next_callback = next(
+        button.callback_data
+        for row in page_entry[2]["reply_markup"].keyboard
+        for button in row
+        if "lyrics_page_" in button.callback_data and button.callback_data.endswith("_1_111")
+    )
+
+    handle_callback(make_callback(
+        chat_id, user_id, source_message.message_id, "menu_111", "lyrics-menu"
+    ))
+    assert (chat_id, source_message.message_id) not in bot.deleted
+    assert pending.get((chat_id, user_id)) is None
+
+    current_menu = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, current_menu.message_id, "search", "start-new-search"
+    ))
+    assert pending.get((chat_id, user_id)) == "search"
+    active_prompt = bot.sent[-1][1]
+
+    handle_callback(make_callback(
+        chat_id, user_id, source_message.message_id,
+        next_callback.removeprefix("music_"), "old-message-next",
+    ))
+
+    assert bot.edited[-1][0:2] == (chat_id, source_message.message_id)
+    assert "Страница 2/" in bot.edited[-1][2]
+    assert pending.get((chat_id, user_id)) == "search"
+    assert bot.sent[-1][1] == active_prompt
+    assert (chat_id, source_message.message_id) not in bot.deleted
+
+
+def test_lyrics_pagination_restores_record_from_persistent_cache(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, _pending, _show_menu, handle_callback, _ = make_environment()
+    text = "Куплет " + "слово " * 220 + "\\n\\nПрипев " + "припев " * 220
+    record = {
+        "id": 777,
+        "trackName": "Песня из кэша",
+        "artistName": "Исполнитель из кэша",
+        "plainLyrics": text,
+    }
+    bot.lyrics_service.get_lyrics_record.return_value = record
+    bot.lyrics_service._plain_lyrics.side_effect = lambda item: item["plainLyrics"]
+    source_message_id = 900
+    handle_callback(make_callback(
+        chat_id, user_id, source_message_id,
+        "lyrics_page_777_1_111", "restore-from-cache",
+    ))
+
+    bot.lyrics_service.get_lyrics_record.assert_called_once_with("777")
+    assert bot.edited[-1][0:2] == (chat_id, source_message_id)
+    assert "Песня из кэша" in bot.edited[-1][2]
+    assert "Страница 2/" in bot.edited[-1][2]
+
+
+def test_stale_lyrics_pagination_removes_keyboard_without_deleting_text(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, _pending, _show_menu, handle_callback, _ = make_environment()
+    source_message_id = 901
+    handle_callback(make_callback(
+        chat_id, user_id, source_message_id,
+        "lyrics_page_999_1_111", "stale-lyrics",
+    ))
+
+    assert bot.answered_details[-1] == (
+        "stale-lyrics",
+        {"text": "Текст устарел, повторите поиск", "show_alert": False},
+    )
+    assert bot.edited_markup == [(chat_id, source_message_id, None)]
+    assert bot.edited == []
+    assert bot.deleted == []
+
+def test_music_screen_state_is_safe_under_concurrent_show_and_delete():
+    from concurrent.futures import ThreadPoolExecutor
+
+    chat_id, user_id = -100123, 111
+    bot, _pending, show_menu, _handle_callback, handlers = make_environment()
+    _execute_search, _refine, cancel_search = handlers
+
+    def show(_index):
+        show_menu(make_message(chat_id, user_id))
+
+    def delete(_index):
+        cancel_search(chat_id, actor_id=user_id)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [
+            executor.submit(show if index % 2 == 0 else delete, index)
+            for index in range(40)
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    cancel_search(chat_id, actor_id=user_id)
+

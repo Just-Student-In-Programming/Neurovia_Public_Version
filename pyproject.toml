@@ -1,0 +1,35 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["D"]
+ignore = [
+    "D104", # Пакеты не требуют формального описания __init__.py.
+    "D105", # Магические методы документируются по необходимости.
+    "D107", # Документация конструктора обычно относится к классу.
+    "D203", # Используем D211: пустая строка перед docstring класса не нужна.
+    "D213", # Используем D212: краткое описание начинается на первой строке.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.11"
+files = [
+    "storage/sqlite_connection.py",
+    "storage/sqlite_user_store.py",
+    "storage/user_repository.py",
+    "storage/sqlite_groq_quota.py",
+    "services/groq_quota.py",
+]
+check_untyped_defs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+follow_imports = "silent"
