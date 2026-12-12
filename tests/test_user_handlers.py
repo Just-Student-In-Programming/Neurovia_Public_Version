@@ -275,6 +275,7 @@ def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
     ai_service = SimpleNamespace(history=Mock())
     ai_service.history.get.return_value = []
     cancel_popular_search = Mock()
+    cancel_music_search = Mock()
     process_ai_message = Mock()
     monkeypatch.setattr(module, "process_ai_message", process_ai_message)
 
@@ -283,6 +284,7 @@ def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
         ai_service=ai_service,
         user_repository=Mock(),
         music_pending=music_pending,
+        cancel_music_search=cancel_music_search,
         cancel_popular_search=cancel_popular_search,
     )
     help_handler = next(
@@ -311,4 +313,12 @@ def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
     assert music_pending.get((chat_id, alice_id)) is None
     assert music_pending.get((chat_id, bob_id)) == "search"
     assert cancel_popular_search.call_count == 2
+    assert cancel_music_search.call_count == 2
+    assert all(
+        call.kwargs == {
+            "actor_id": alice_id,
+            "clear_awaiting_clue": True,
+        }
+        for call in cancel_music_search.call_args_list
+    )
     process_ai_message.assert_called_once()

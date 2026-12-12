@@ -397,6 +397,68 @@ def register_admin_handlers(
         else:
             bot.reply_to(command_message, text, parse_mode="HTML", reply_markup=markup)
 
+    def _monthly_users_page(page, *, command_message=None, callback=None):
+        page_size = 10
+        total = moderation_repository.count_monthly_users(days=30)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = min(max(0, page), total_pages - 1)
+        users = moderation_repository.list_monthly_users(
+            limit=page_size, offset=page * page_size, days=30
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        lines = [
+            "<b>👥 NEUROVIA · ПОЛЬЗОВАТЕЛИ (30 ДНЕЙ)</b>",
+            f"Всего активных: <b>{total}</b>",
+            f"<i>Страница {page + 1} из {total_pages}</i>",
+        ]
+        if not users:
+            lines.append("\nЗа последние 30 дней пользователей не обнаружено.")
+        for item in users:
+            name = " ".join(
+                part for part in (item.get("first_name"), item.get("last_name")) if part
+            ) or "Нет ника"
+            username = "@" + item["username"] if item.get("username") else "Нет username"
+            status = "🔒 заблокирован" if item["is_blocked"] else (
+                "⏳ временный мут" if item.get("mute_until") else "активен"
+            )
+            lines.append(
+                f"\n<b>{html.escape(name)}</b> · {html.escape(username)}\n"
+                f"ID: <code>{item['user_id']}</code> · обращений: "
+                f"<b>{item.get('total_messages', 0)}</b> · {status}"
+            )
+            markup.add(types.InlineKeyboardButton(
+                f"👤 {name[:28]} · {item['user_id']}",
+                callback_data=f"nvadmin:user:{item['user_id']}",
+            ))
+        navigation = []
+        if page > 0:
+            navigation.append(types.InlineKeyboardButton(
+                "⬅️", callback_data=f"nvadmin:users:{page - 1}"
+            ))
+        navigation.append(types.InlineKeyboardButton(
+            f"{page + 1} / {total_pages}", callback_data="nvadmin:noop"
+        ))
+        if page + 1 < total_pages:
+            navigation.append(types.InlineKeyboardButton(
+                "➡️", callback_data=f"nvadmin:users:{page + 1}"
+            ))
+        markup.row(*navigation)
+        text = "\n".join(lines)
+        if callback is not None:
+            bot.edit_message_text(
+                text, chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                parse_mode="HTML", reply_markup=markup,
+            )
+        else:
+            bot.reply_to(command_message, text, parse_mode="HTML", reply_markup=markup)
+
+    def users_command(message):
+        if moderation_repository is None:
+            bot.reply_to(message, "Реестр пользователей недоступен.")
+            return
+        _monthly_users_page(0, command_message=message)
+
     def moderation_panel(message):
         if moderation_repository is None:
             bot.reply_to(message, "Модерация недоступна.")
@@ -407,6 +469,8 @@ def register_admin_handlers(
         summary = moderation_repository.get_user_summary(user_id)
         name = " ".join(part for part in (summary.get("first_name"), summary.get("last_name")) if part) or "Нет ника"
         username = "@" + summary["username"] if summary.get("username") else "Нет username"
+        first_seen = _format_timestamp(summary.get("first_seen_at"))
+        last_seen = _format_timestamp(summary.get("last_seen_at"))
         activity = summary.get("activity_24h", {})
         labels = {
             "message:text": "Текстовые сообщения",
@@ -450,6 +514,9 @@ def register_admin_handlers(
             "<b>👤 NEUROVIA · КАРТОЧКА</b>\n"
             f"Имя: {html.escape(name)}\nUsername: {html.escape(username)}\n"
             f"Telegram ID: <code>{user_id}</code>\n"
+            f"Первый визит: <b>{html.escape(first_seen)}</b>\n"
+            f"Последний визит: <b>{html.escape(last_seen)}</b>\n"
+            f"Обращений за 30 дней: <b>{summary.get('total_messages_30d', 0)}</b>\n"
             f"Роль: <b>{'ADMIN' if is_admin else 'USER'}</b>\n"
             f"Статус: {html.escape(status)}" + ("" if is_admin else block_details) + "\n"
             f"Мутов за 24 часа: <b>{summary['mute_count_24h']}</b>\n"
@@ -484,18 +551,25 @@ def register_admin_handlers(
         parts = (message.text or "").split()
         if len(parts) > 1:
             try:
-                user_id = int(parts[1])
-                if user_id <= 0:
-                    raise ValueError
+                raw_identifier = parts[1]
+                if raw_identifier.startswith("@"):
+                    user_id = moderation_repository.find_user_id_by_username(raw_identifier)
+                    if user_id is None:
+                        bot.reply_to(message, "Пользователь с таким username не найден.")
+                        return
+                else:
+                    user_id = int(raw_identifier)
+                    if user_id <= 0:
+                        raise ValueError
                 text, markup = user_card(user_id)
                 bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
             except (TypeError, ValueError):
-                bot.reply_to(message, "Использование: /user [TELEGRAM_ID]")
+                bot.reply_to(message, "Использование: /user [TELEGRAM_ID|@username]")
             except Exception:
                 logger.exception("Не удалось открыть карточку пользователя.")
                 bot.reply_to(message, "Не удалось загрузить карточку пользователя.")
             return
-        _recent_users_page(0, command_message=message)
+        _monthly_users_page(0, command_message=message)
 
     def _blocked_users_page(page, *, command_message=None, callback=None, mode="blacklist"):
         if moderation_repository is None:
@@ -702,6 +776,11 @@ def register_admin_handlers(
                 if page < 0:
                     raise ValueError
                 _recent_users_page(page, callback=call)
+            elif len(parts) == 3 and parts[1] == "users":
+                page = int(parts[2])
+                if page < 0:
+                    raise ValueError
+                _monthly_users_page(page, callback=call)
             elif parts == ["nvadmin", "noop"]:
                 safe_answer_callback_query(bot, call.id, "Номер текущей страницы.")
                 return
@@ -781,6 +860,7 @@ def register_admin_handlers(
             bot.reply_to(message, "Не удалось выполнить действие модерации.")
 
     register("moderation", moderation_panel)
+    register("users", users_command)
     register("user", moderation_user)
     register("blacklist", lambda message: blacklist_page(0, message=message))
     register("block", lambda message: moderation_id_command(message, "block"))

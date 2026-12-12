@@ -93,8 +93,6 @@ def test_restart_does_not_start_second_process_if_stop_fails():
 
 
 def test_status_command_is_compact_and_reports_health_uptime_resources_and_daily_requests():
-    import control_manager
-
     controller, bot, supervisor = make_controller()
     supervisor.status.return_value = {
         "running": True,
@@ -672,7 +670,6 @@ def test_auto_delete_disabled_preserves_reply_to_behavior():
 
 
 def test_control_manager_uses_bounded_log_rotation(monkeypatch, tmp_path):
-    import logging
     from logging.handlers import RotatingFileHandler
     import control_manager
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class AdminCommand:
+    """Describe one command exposed by an administrative interface."""
     name: str
     description: str
     usage: str = ""
@@ -16,7 +17,8 @@ COMMANDS = (
     AdminCommand("help", "Показать эту справку", category="ИНФОРМАЦИЯ"),
     AdminCommand("diagnostics", "Проверить Telegram, Groq, квоты и расход токенов", category="МОНИТОРИНГ"),
     AdminCommand("moderation", "Сводка активности и нарушителей за 24 часа", category="МОДЕРАЦИЯ"),
-    AdminCommand("user", "Открыть карточку пользователя", "ID", "МОДЕРАЦИЯ"),
+    AdminCommand("users", "Пользователи за последние 30 дней", category="МОДЕРАЦИЯ"),
+    AdminCommand("user", "Карточка пользователя", "[ID|@username]", "МОДЕРАЦИЯ"),
     AdminCommand("blacklist", "Показать заблокированных пользователей", category="МОДЕРАЦИЯ"),
     AdminCommand("block", "Заблокировать пользователя", "ID", "ДЕЙСТВИЯ"),
     AdminCommand("unblock", "Снять блокировку пользователя", "ID", "ДЕЙСТВИЯ"),

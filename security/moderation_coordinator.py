@@ -110,7 +110,10 @@ class ModerationCoordinator:
 
         actor = getattr(update, "from_user", None)
         actor_id = getattr(actor, "id", None)
-        chat = getattr(update, "message", None) if is_callback else getattr(update, "chat", None)
+        chat = (
+            getattr(getattr(update, "message", None), "chat", None)
+            if is_callback else getattr(update, "chat", None)
+        )
         chat_id = getattr(chat, "id", None)
         message_id = getattr(update, "message_id", None) if is_message else getattr(
             getattr(update, "message", None), "message_id", None
@@ -179,6 +182,11 @@ class ModerationCoordinator:
                     limit=2_147_483_647,
                     **profile,
                 )
+                event_key = (
+                    f"callback:{update.id}" if is_callback
+                    else f"message:{chat_id}:{message_id}"
+                )
+                self.repository.record_user_event(actor_id, event_key=event_key)
                 action = self._classify_action(update, is_callback=is_callback)
                 category_policy = {
                     "text": (5, 5),
@@ -381,11 +389,10 @@ class ModerationCoordinator:
         username = getattr(actor, "username", None)
         username_text = f"@{username}" if username else "не указан"
         chat_type = getattr(chat, "type", "unknown")
-        chat_title = html.escape(str(getattr(chat, "title", None) or chat_type))
         source = (
-            f"Группа: {chat_title} (ID <code>{getattr(chat, 'id', 0)}</code>)"
+            f"Группа <code>{getattr(chat, 'id', 0)}</code>"
             if chat_type in {"group", "supergroup"}
-            else "Личный чат"
+            else "Личные сообщения"
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(

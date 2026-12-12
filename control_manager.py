@@ -1477,6 +1477,7 @@ def _run_control_polling(
     retry_log_state = _TelegramRetryLogState()
     connection_monitor = _TelegramPollingConnectionMonitor(bot)
     connection_monitor.install()
+    connection_monitor.mark_polling_started()
     try:
         while shutdown_event is None or not shutdown_event.is_set():
             try:

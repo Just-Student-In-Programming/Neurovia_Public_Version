@@ -125,6 +125,28 @@ def clean_music_clue(text: str) -> str:
         clue,
         flags=re.IGNORECASE,
     )
+    # Remove explicit correction prefixes only when they introduce additional
+    # identifying text; a standalone title such as "Не та песня" is preserved.
+    clue = re.sub(
+        r"^\s*(?:не\s+то|не\s+та|нет|другая\s+песня|другой\s+трек)"
+        r"\s*[,—-]?\s*(?!(?:песня|трек)\b)(?=\S)",
+        "",
+        clue,
+        flags=re.IGNORECASE,
+    )
+    # Author/performer wording is metadata, not part of the artist query.
+    clue = re.sub(
+        r"^\s*(?:исполняет|по[её]т|автор)\s+",
+        "",
+        clue,
+        flags=re.IGNORECASE,
+    )
+    clue = re.sub(
+        r"\s+(?:исполняет|по[её]т|автор)\s*$",
+        "",
+        clue,
+        flags=re.IGNORECASE,
+    )
     return " ".join(clue.split()).strip(" .,!?:;—-")
 
 

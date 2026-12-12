@@ -1,8 +1,17 @@
+"""Конфигурация Neurovia: переменные окружения, лимиты и пути ресурсов."""
+
 import os
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+
+from core.timezone_config import (
+    BOT_TZ as BOT_TZ,
+    BOT_TIMEZONE_LABEL as BOT_TIMEZONE_LABEL,
+    BOT_TIMEZONE_NAME as BOT_TIMEZONE_NAME,
+)
 
 
 # Корневая папка проекта
@@ -37,8 +46,6 @@ def _get_positive_int_env(name: str, default: int) -> int:
     return value
 
 
-from core.timezone_config import BOT_TZ, BOT_TIMEZONE_LABEL, BOT_TIMEZONE_NAME
-
 
 # API-ключи
 TELEGRAM_TOKEN = get_required_env("TELEGRAM_TOKEN")
@@ -53,6 +60,33 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 _required_channel_id_raw = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
 REQUIRED_CHANNEL_ID: int | None = None
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", "").strip()
+
+
+def _validate_required_channel_url(value: str) -> str:
+    """Проверяет, что ссылка обязательной подписки ведёт на Telegram."""
+    try:
+        parsed = urlsplit(value)
+        valid = (
+            parsed.scheme == "https"
+            and parsed.hostname == "t.me"
+            and parsed.port is None
+            and not parsed.username
+            and not parsed.password
+            and parsed.path not in {"", "/"}
+            and not parsed.query
+            and not parsed.fragment
+            and not any(character.isspace() for character in value)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(
+            "REQUIRED_CHANNEL_URL должен быть HTTPS-ссылкой вида "
+            "https://t.me/channel или https://t.me/+invite."
+        )
+    return value
+
+
 if _required_channel_id_raw:
     try:
         REQUIRED_CHANNEL_ID = int(_required_channel_id_raw)
@@ -62,6 +96,7 @@ if _required_channel_id_raw:
         raise ValueError("REQUIRED_CHANNEL_ID должен быть отрицательным ID канала.")
     if not REQUIRED_CHANNEL_URL:
         raise ValueError("REQUIRED_CHANNEL_URL обязателен, если включена проверка подписки.")
+    REQUIRED_CHANNEL_URL = _validate_required_channel_url(REQUIRED_CHANNEL_URL)
 
 
 def _parse_int_set_env(name: str) -> frozenset[int]:

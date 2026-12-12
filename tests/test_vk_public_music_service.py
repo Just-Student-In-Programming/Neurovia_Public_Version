@@ -1,7 +1,5 @@
 from unittest.mock import patch
 
-import yt_dlp
-
 from services.music_service import MusicService
 from services.vk_public_music_service import VKPublicMusicService
 

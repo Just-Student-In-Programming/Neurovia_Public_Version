@@ -196,4 +196,48 @@ def test_renderer_owns_markdown_parse_fallback_instead_of_shared_delivery_fallba
     assert bot.calls[0]["parse_mode"] == "MarkdownV2"
     assert bot.calls[1]["parse_mode"] is None
     assert bot.calls[1]["text"] != DELIVERY_FALLBACK
+    assert bot.calls[1]["text"] == "Ответ"
 
+
+
+
+def test_entity_safe_breaks_use_real_newlines_and_tabs():
+    text = "abcd\nxy z"
+    result = MessageRenderer._insert_entity_safe_breaks(
+        text,
+        entities=[],
+        limit=260,
+    )
+    assert result == text
+
+    tabbed = "abcd\tz"
+    result = MessageRenderer._insert_entity_safe_breaks(
+        tabbed,
+        entities=[],
+        limit=260,
+    )
+    assert result == "abcd\nz"
+    assert len(result.encode("utf-16-le")) // 2 == len(
+        tabbed.encode("utf-16-le")
+    ) // 2
+
+
+def test_renderer_markdown_failure_falls_back_to_readable_plain_text(monkeypatch):
+    from presentation import message_renderer
+
+    def fail_conversion(_text):
+        raise RuntimeError("converter failed")
+
+    monkeypatch.setattr(message_renderer.telegramify_markdown, "convert", fail_conversion)
+    bot = FakeBot()
+
+    MessageRenderer(bot).send(
+        123,
+        "**Важный текст** и [ссылка](https://example.com)",
+    )
+
+    assert len(bot.calls) == 1
+    assert bot.calls[0]["parse_mode"] is None
+    assert bot.calls[0]["text"] == "Важный текст и ссылка"
+    assert "**" not in bot.calls[0]["text"]
+    assert "[ссылка]" not in bot.calls[0]["text"]

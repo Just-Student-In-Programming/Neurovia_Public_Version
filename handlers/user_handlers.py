@@ -1,3 +1,4 @@
+"""Telegram-обработчики пользовательских команд, меню и событий аккаунта."""
 
 import logging
 import random
@@ -74,14 +75,29 @@ def register_user_handlers(
     cancel_popular_search: Callable[..., None] | None = None,
     on_music_search=None,
     request_guard=None,
-) -> None:
-    """Регистрирует пользовательские команды и обработчики."""
+) -> Callable[..., None]:
+    """Регистрирует пользовательские команды и возвращает обработчик /start."""
 
     # Команда /start.
     @bot.message_handler(commands=["start"])
-    def send_welcome(message):
-        user = getattr(message, "from_user", None)
+    def send_welcome(message, *, user_override=None, reply=True):
+        user = (
+            user_override
+            if user_override is not None
+            else getattr(message, "from_user", None)
+        )
         actor_id = getattr(user, "id", None)
+
+        def deliver(text, markup):
+            if reply:
+                bot.reply_to(message, text, reply_markup=markup)
+            else:
+                bot.send_message(
+                    message.chat.id,
+                    text,
+                    reply_markup=markup,
+                )
+
         _clear_input_mode(music_pending, message.chat.id, actor_id)
         if _valid_actor_id(actor_id):
             if cancel_music_search is not None:
@@ -94,10 +110,9 @@ def register_user_handlers(
 
         if user is None or not _valid_actor_id(actor_id):
             user_logger.info(log_incoming(message, "команду /start"))
-            bot.reply_to(
-                message,
+            deliver(
                 "Привет! не стоило тебе этого делать...",
-                reply_markup=build_main_keyboard(message.chat.id),
+                build_main_keyboard(message.chat.id),
             )
             return
 
@@ -115,17 +130,18 @@ def register_user_handlers(
                 "Что будем делать?"
             )
 
-        user_logger.info(
-            log_incoming(message, "команду /start")
-        )
+        if user_override is None:
+            user_logger.info(log_incoming(message, "команду /start"))
+        else:
+            user_logger.info(
+                "subscription.start_resumed | chat=%s user=%s",
+                message.chat.id,
+                actor_id,
+            )
 
         markup = build_main_keyboard(message.chat.id)
 
-        bot.reply_to(
-            message,
-            welcome_text,
-            reply_markup=markup,
-        )
+        deliver(welcome_text, markup)
 
     # Кнопка помощи.
     @bot.message_handler(commands=["help"])
@@ -135,6 +151,12 @@ def register_user_handlers(
     def help_button(message):
         actor_id = getattr(getattr(message, "from_user", None), "id", None)
         _clear_input_mode(music_pending, message.chat.id, actor_id)
+        if _valid_actor_id(actor_id) and cancel_music_search is not None:
+            cancel_music_search(
+                message.chat.id,
+                actor_id=actor_id,
+                clear_awaiting_clue=True,
+            )
         if _valid_actor_id(actor_id) and cancel_popular_search is not None:
             cancel_popular_search(chat_id=message.chat.id, actor_id=actor_id)
         user_logger.info(
@@ -177,6 +199,12 @@ def register_user_handlers(
         chat_id = message.chat.id
         actor_id = getattr(getattr(message, "from_user", None), "id", None)
         _clear_input_mode(music_pending, chat_id, actor_id)
+        if _valid_actor_id(actor_id) and cancel_music_search is not None:
+            cancel_music_search(
+                chat_id,
+                actor_id=actor_id,
+                clear_awaiting_clue=True,
+            )
         if _valid_actor_id(actor_id) and cancel_popular_search is not None:
             cancel_popular_search(chat_id=chat_id, actor_id=actor_id)
         topic = random.choice(JOKE_TOPICS)
@@ -244,8 +272,6 @@ def register_user_handlers(
                 "Не удалось определить пользователя Telegram. История и музыкальные сессии не изменены.",
             )
             return
-
-        scope_key = (chat_id, actor_id)
 
         if cancel_music_search is not None:
             cancel_music_search(chat_id, actor_id=actor_id)
@@ -396,3 +422,5 @@ def register_user_handlers(
                     "ADMIN_CHAT_ID не настроен: уведомление о разблокировке %s не отправлено.",
                     user_info,
                 )
+
+    return send_welcome

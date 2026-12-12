@@ -10,6 +10,9 @@ class FakeBot:
     def get_me(self):
         return Mock(id=123456789, username="test_bot", first_name="Neurovia")
 
+    def get_updates(self, **_kwargs):
+        return []
+
     def infinity_polling(self, **_kwargs):
         raise KeyboardInterrupt
 

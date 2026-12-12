@@ -1,19 +1,21 @@
 """Регистрация пользовательских Telegram-обработчиков Neurovia."""
 
+import re
 import time
 
 import config
 
 from core.maintenance import get_maintenance_state
-from presentation.telegram_delivery import safe_answer_callback_query
 from handlers.admin_handlers import register_admin_handlers
 from handlers.media_handlers import register_media_handlers
 from handlers.message_handlers import register_message_handlers
 from handlers.music_handlers import register_music_handlers
 from handlers.popular_handlers import register_popular_handlers
 from handlers.user_handlers import register_user_handlers
-from services.mode_manager import ModeManager
+from presentation.telegram_delivery import safe_answer_callback_query
+from security.admin.command_registry import COMMANDS
 from services.artist_popular_service import ArtistPopularTracksService
+from services.mode_manager import ModeManager
 
 
 def _is_silent_chat(chat_id: int | None) -> bool:
@@ -21,8 +23,31 @@ def _is_silent_chat(chat_id: int | None) -> bool:
     return chat_id is not None and chat_id in config.SILENT_CHAT_IDS
 
 
-def _is_allowed_silent_callback(call) -> bool:
-    """Разрешает nvadmin:/nvmod: в Silent Chat; сами обработчики всё равно проверяют права."""
+_ADMIN_COMMAND_NAMES = frozenset(command.name.casefold() for command in COMMANDS)
+_QUICK_ADMIN_COMMAND_RE = re.compile(r"^/(?:user|unblock)_\d+(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
+_ADMIN_COMMAND_RE = re.compile(r"^/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)")
+
+
+def is_allowed_silent_admin_command(message) -> bool:
+    """Разрешает в Silent Chat только команды каталога от ID администраторов."""
+    actor_id = getattr(getattr(message, "from_user", None), "id", None)
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return False
+    if actor_id not in config.ADMIN_IDS:
+        return False
+
+    text = getattr(message, "text", None)
+    if not isinstance(text, str):
+        return False
+    if _QUICK_ADMIN_COMMAND_RE.match(text):
+        return True
+
+    match = _ADMIN_COMMAND_RE.match(text)
+    return bool(match and match.group(1).casefold() in _ADMIN_COMMAND_NAMES)
+
+
+def is_allowed_silent_callback(call) -> bool:
+    """Разрешает callback админских интерфейсов; проверка прав остаётся в хендлерах."""
     data = str(getattr(call, "data", "") or "")
     return data.startswith(("nvadmin:", "nvmod:"))
 
@@ -32,7 +57,7 @@ def _is_silent_chat_callback(call) -> bool:
     message = getattr(call, "message", None)
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", None)
-    return _is_silent_chat(chat_id) and not _is_allowed_silent_callback(call)
+    return _is_silent_chat(chat_id) and not is_allowed_silent_callback(call)
 
 
 def register_handlers(
@@ -45,6 +70,7 @@ def register_handlers(
     request_guard=None,
     moderation_repository=None,
     terminal_console=None,
+    subscription_handlers=None,
 ):
     """Подключает музыкальные, мультимедийные и пользовательские обработчики."""
     music_pending = ModeManager(ttl_seconds=30 * 60)
@@ -52,9 +78,8 @@ def register_handlers(
     def should_block_message(message) -> bool:
         if get_maintenance_state()["enabled"]:
             return True
-        return _is_silent_chat(
-            getattr(getattr(message, "chat", None), "id", None)
-        )
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        return _is_silent_chat(chat_id) and not is_allowed_silent_admin_command(message)
 
     @bot.message_handler(
         func=should_block_message,
@@ -124,7 +149,7 @@ def register_handlers(
         cancel_popular_search=cancel_popular_search,
     )
 
-    register_user_handlers(
+    start_handler = register_user_handlers(
         bot,
         ai_service,
         user_repository,
@@ -135,6 +160,8 @@ def register_handlers(
         cancel_popular_search=cancel_popular_search,
         request_guard=request_guard,
     )
+    if subscription_handlers is not None:
+        subscription_handlers.set_start_handler(start_handler)
 
     shutdown_popular_search = register_popular_handlers(
         bot,
@@ -218,4 +245,8 @@ def register_handlers(
     return cancel_all_music_searches
 
 
-__all__ = ["register_handlers"]
+__all__ = [
+    "register_handlers",
+    "is_allowed_silent_admin_command",
+    "is_allowed_silent_callback",
+]

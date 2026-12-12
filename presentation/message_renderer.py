@@ -1,6 +1,7 @@
 """Consistent Telegram message formatting and delivery."""
 
 import logging
+import re
 
 import telegramify_markdown
 from telebot.apihelper import ApiTelegramException
@@ -39,17 +40,17 @@ class MessageRenderer:
             inside_code = any(
                 start <= offset < end for start, end in protected_ranges
             )
-            if char == "\\n":
+            if char == "\n":
                 output.append(char)
                 current_length = 0
             elif (
-                char in {" ", "\\t"}
+                char in {" ", "\t"}
                 and current_length >= limit - 256
                 and not inside_code
             ):
-                # Replacing a space/tab with a newline keeps its UTF-16 width,
-                # so existing Telegram entity offsets remain valid.
-                output.append("\\n")
+                # Space and tab are each one UTF-16 unit, as is a newline,
+                # so replacing either one preserves Telegram entity offsets.
+                output.append("\n")
                 current_length = 0
             else:
                 output.append(char)
@@ -57,6 +58,22 @@ class MessageRenderer:
             offset += char_length
 
         return "".join(output)
+
+    @staticmethod
+    def _markdown_to_plain_text(text: str) -> str:
+        """Remove Markdown control syntax for a readable plain-text fallback."""
+        text = re.sub(r"(?m)^[ ]{0,3}(\x60{3,}|~{3,})[^\r\n]*\r?\n", "", text)
+        text = re.sub(r"(?m)^[ ]{0,3}(\x60{3,}|~{3,})[ ]*$", "", text)
+        text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", text)
+        text = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", text)
+        text = re.sub(r"(?m)^[ \t]*>[ \t]?", "", text)
+        text = re.sub(r"(?m)^[ \t]*[-_=*]{3,}[ \t]*$", "", text)
+        text = re.sub(r"(\*\*|__|~~|\x60{1,2})(.*?)\1", r"\2", text, flags=re.DOTALL)
+        text = re.sub(r"(?<!\w)[*_]([^*_]+)[*_](?!\w)", r"\1", text)
+        text = re.sub(r"\\([\\\x60*_{}\[\]()#+\-.!|>])", r"\1", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
 
     def _render_chunks(self, text: str, markdown: bool):
         """Return text chunks plus per-chunk Telegram entities when supported."""
@@ -117,6 +134,7 @@ class MessageRenderer:
         reply_markup=None,
         markdown: bool = True,
     ) -> list:
+        """Render and send a message, splitting it into Telegram-safe chunks."""
         if not isinstance(text, str) or not text.strip():
             return []
 
@@ -129,9 +147,13 @@ class MessageRenderer:
                 "formatting.fallback | reason=markdown_conversion_failed",
                 exc_info=True,
             )
+            plain_text = self._markdown_to_plain_text(text)
             chunks = [
                 (chunk, None, None)
-                for chunk in split_plain_text(text, min(self.max_length, 2000))
+                for chunk in split_plain_text(
+                    plain_text,
+                    min(self.max_length, 2000),
+                )
             ]
 
         chunks = [
@@ -175,9 +197,10 @@ class MessageRenderer:
                     index,
                     total,
                 )
+                plain_text = self._markdown_to_plain_text(chunk_text)
                 sent = self.bot.send_message(
                     chat_id,
-                    chunk_text,
+                    plain_text,
                     reply_markup=markup,
                 )
                 if sent is None or getattr(sent, "_neurovia_delivery_failed", False):

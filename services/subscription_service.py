@@ -45,6 +45,7 @@ class SubscriptionService:
         return bool(self.channel_id)
 
     def invalidate(self, user_id: int) -> None:
+        """Удаляет кэшированный статус подписки пользователя."""
         with self._lock:
             self._cache.pop(user_id, None)
 
@@ -58,8 +59,8 @@ class SubscriptionService:
     def check(self, user_id: int, *, force: bool = False) -> str:
         """Возвращает subscribed, not_subscribed или unavailable.
 
-Кэширует только определённые ответы; сбой Telegram API не кэшируется.
-"""
+        Кэширует только определённые ответы; сбой Telegram API не кэшируется.
+        """
         if not self.enabled:
             return "subscribed"
         now = monotonic()
@@ -73,13 +74,16 @@ class SubscriptionService:
                         return "subscribed" if is_member else "not_subscribed"
                     self._cache.pop(user_id, None)
         try:
-            member = self.member_checker(self.channel_id, user_id, timeout=10)
+            # pyTelegramBotAPI 4.37.1 does not accept timeout in get_chat_member().
+            # HTTP timeouts are configured centrally through telebot.apihelper.
+            member = self.member_checker(self.channel_id, user_id)
             is_member = self._is_member(member)
-        except Exception:
-            logger.warning(
-                "subscription.check_unavailable | user_id=%s",
+        except Exception as exc:
+            logger.exception(
+                "subscription.check_unavailable | channel_id=%s user_id=%s error_type=%s",
+                self.channel_id,
                 user_id,
-                exc_info=True,
+                type(exc).__name__,
             )
             return "unavailable"
         with self._lock:

@@ -11,17 +11,26 @@ import config
 from core.application import Application
 from core.bot import create_bot
 from core.lifecycle_client import extract_lifecycle_credentials
+from core.maintenance import get_maintenance_state
+from core.request_context import (
+    set_update_admission_handler,
+    set_update_pre_admission_handler,
+)
 from core.terminal_console import TerminalConsole
-from core.request_context import set_update_admission_handler
-from handlers import register_handlers
+from handlers import (
+    is_allowed_silent_admin_command,
+    is_allowed_silent_callback,
+    register_handlers,
+)
+from handlers.subscription_handlers import SubscriptionHandlers
+from presentation.telegram_delivery import safe_answer_callback_query
 from security import RequestGuard
 from security.moderation_coordinator import ModerationCoordinator
 from services.ai_service import AIService
+from services.groq_usage import set_quota_alert_callback
 from services.lyrics_service import LyricsService
 from services.music_service import MusicService
 from services.subscription_service import SubscriptionService
-from handlers.subscription_handlers import SubscriptionHandlers
-from services.groq_usage import set_quota_alert_callback
 from storage.history_repository import HistoryRepository
 from storage.moderation_repository import ModerationRepository
 from storage.sqlite_maintenance import run_default_sqlite_maintenance
@@ -183,6 +192,54 @@ def create_application() -> Application:
         subscription_handlers = SubscriptionHandlers(bot, subscription_service)
         subscription_handlers.register_handlers()
 
+        def filter_before_admission(update) -> bool:
+            """Отсекает Silent Chat до подписки, модерации и учёта запросов."""
+            if get_maintenance_state()["enabled"]:
+                return True
+
+            callback = update if hasattr(update, "data") else getattr(
+                update, "callback_query", None
+            )
+            if callback is not None:
+                callback_message = getattr(callback, "message", None)
+                chat_id = getattr(
+                    getattr(callback_message, "chat", None), "id", None
+                )
+                if chat_id in config.SILENT_CHAT_IDS:
+                    if is_allowed_silent_callback(callback):
+                        return True
+                    safe_answer_callback_query(
+                        bot,
+                        callback.id,
+                        "Действие недоступно в этом чате.",
+                    )
+                    return False
+                return True
+
+            message = update if hasattr(update, "chat") else getattr(
+                update, "message", None
+            )
+            if message is not None:
+                chat_id = getattr(getattr(message, "chat", None), "id", None)
+                if chat_id in config.SILENT_CHAT_IDS:
+                    if is_allowed_silent_admin_command(message):
+                        logger.debug(
+                            "silent_chat.admin_command_allowed | chat=%s user=%s command=%s",
+                            chat_id,
+                            getattr(getattr(message, "from_user", None), "id", None),
+                            (getattr(message, "text", "") or "").split(maxsplit=1)[0][:64],
+                        )
+                        return True
+                    logger.debug(
+                        "silent_chat.message_ignored | chat=%s user=%s",
+                        chat_id,
+                        getattr(getattr(message, "from_user", None), "id", None),
+                    )
+                    return False
+            return True
+
+        set_update_pre_admission_handler(filter_before_admission)
+
         def audit_request_rejection(actor_id, decision, content_length) -> bool:
             return moderation_coordinator.handle_rejection(
                 actor_id,
@@ -238,6 +295,7 @@ def create_application() -> Application:
             request_guard=request_guard,
             moderation_repository=moderation_repository,
             terminal_console=terminal_console,
+            subscription_handlers=subscription_handlers,
         )
 
         application = Application(
@@ -249,6 +307,7 @@ def create_application() -> Application:
             terminal_console=terminal_console,
             ai_service=ai_service,
             sqlite_maintenance=run_default_sqlite_maintenance,
+            is_user_blocked=moderation_repository.is_user_blocked,
         )
 
         set_quota_alert_callback(notify_quota_admins)

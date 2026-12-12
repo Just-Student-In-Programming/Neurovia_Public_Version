@@ -803,29 +803,88 @@ class MusicService:
         return final_results
 
     @staticmethod
+    def _candidate_title_overlap(track: dict, candidate: dict) -> float:
+        """Return the best significant-token overlap across title variants."""
+        ignored = {
+            "official", "audio", "video", "lyrics", "lyric", "music",
+            "клип", "песня", "трек", "officially", "hd", "4k",
+        }
+        stopwords = {
+            "на", "по", "за", "от", "до", "из", "не", "ни", "но",
+            "да", "ты", "он", "мы", "вы", "in", "on", "at", "to",
+            "of", "by", "my", "is", "it", "the", "and",
+        }
+
+        def tokens(value: str) -> set[str]:
+            normalized = (value or "").casefold().replace("ё", "е")
+            normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+            all_tokens = {
+                token for token in normalized.split()
+                if len(token) > 1 and token not in ignored
+            }
+            significant_tokens = all_tokens - stopwords
+            return significant_tokens or all_tokens
+
+        raw_title = str(candidate.get("title") or "")
+        title_variants = [raw_title]
+        title_variants.extend(re.findall(r"\(([^()]*)\)", raw_title))
+        title_variants.insert(0, re.sub(r"\([^()]*\)", " ", raw_title))
+
+        actual = tokens(str(track.get("title") or ""))
+        if not actual:
+            return 0.0
+        overlaps = []
+        for variant in title_variants:
+            expected = tokens(variant)
+            if expected:
+                overlaps.append(len(expected & actual) / len(expected))
+        return max(overlaps, default=0.0)
+
+    @staticmethod
+    def _candidate_artist_in_title(artist: str, title: str) -> bool:
+        """Check whether the normalized artist name occurs in the full provider title."""
+        def normalize(value: str) -> str:
+            normalized = (value or "").casefold().replace("ё", "е")
+            normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+            return " ".join(normalized.split())
+
+        normalized_artist = normalize(artist)
+        normalized_title = normalize(title)
+        return bool(
+            normalized_artist
+            and re.search(
+                rf"(?<!\w){re.escape(normalized_artist)}(?!\w)",
+                normalized_title,
+            )
+        )
+
+    @staticmethod
     def _candidate_title_matches(track: dict, candidate: dict) -> bool:
         """Match provider results against any language variant of a song title."""
         ignored = {
             "official", "audio", "video", "lyrics", "lyric", "music",
             "клип", "песня", "трек", "officially", "hd", "4k",
         }
+        stopwords = {
+            "на", "по", "за", "от", "до", "из", "не", "ни", "но",
+            "да", "ты", "он", "мы", "вы", "in", "on", "at", "to",
+            "of", "by", "my", "is", "it", "the", "and",
+        }
 
         def tokens(value: str) -> set[str]:
             normalized = (value or "").casefold().replace("ё", "е")
             normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
-            return {
+            all_tokens = {
                 token for token in normalized.split()
                 if len(token) > 1 and token not in ignored
             }
+            significant_tokens = all_tokens - stopwords
+            return significant_tokens or all_tokens
 
         raw_title = str(candidate.get("title") or "")
-        # Genius may append an English translation in parentheses. Treat each
-        # title variant independently; combining languages makes an exact
-        # Russian match look artificially incomplete.
         title_variants = [raw_title]
         title_variants.extend(re.findall(r"\(([^()]*)\)", raw_title))
-        primary_title = re.sub(r"\([^()]*\)", " ", raw_title)
-        title_variants.insert(0, primary_title)
+        title_variants.insert(0, re.sub(r"\([^()]*\)", " ", raw_title))
 
         actual = tokens(str(track.get("title") or ""))
         if not actual:
@@ -966,6 +1025,30 @@ class MusicService:
                         song,
                         query=f"{song['artist']} {song['title']}",
                     )
+                    artist_in_title = self._candidate_artist_in_title(
+                        song["artist"],
+                        str(track.get("title") or ""),
+                    )
+                    exact_title_match = (
+                        self._candidate_title_overlap(track, song) >= 1.0
+                    )
+                    if not (
+                        item.get("artist_match_score", 0.0) >= 0.5
+                        or artist_in_title
+                        or exact_title_match
+                    ):
+                        logger.debug(
+                            "[MUSIC][CANDIDATE][FILTERED] unrelated provider artist "
+                            "song=%s — %s provider_artist=%r channel=%r "
+                            "artist_score=%.3f source=%s",
+                            song["artist"],
+                            song["title"],
+                            track.get("artist"),
+                            track.get("channel") or track.get("uploader"),
+                            item.get("artist_match_score", 0.0),
+                            source,
+                        )
+                        continue
                     item["matched_song"] = f"{song['artist']} — {song['title']}"
                     grouped[index].append(item)
 

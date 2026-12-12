@@ -35,7 +35,7 @@ def test_redacts_telegram_bot_token_inside_api_urls():
     )
 
     assert token not in rendered
-    assert f"/bot***:REDACTED/getUpdates" in rendered
+    assert "/bot***:REDACTED/getUpdates" in rendered
     assert "offset=10" in rendered
 
 

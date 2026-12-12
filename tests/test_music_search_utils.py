@@ -180,3 +180,10 @@ def test_extracts_artist_from_any_song_requests():
 def test_does_not_mistake_lyric_fragments_for_artist_requests():
     assert extract_artist_search_query("знай что ангелы не спят") is None
     assert extract_artist_search_query("буду твоим песиком") is None
+
+
+
+def test_clean_music_clue_removes_correction_and_artist_author_markers():
+    assert clean_music_clue(
+        "не то время и стекло исполняет"
+    ) == "время и стекло"

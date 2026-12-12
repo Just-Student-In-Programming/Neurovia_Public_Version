@@ -49,6 +49,55 @@ mode_logger = logging.getLogger("music.mode")
 user_logger = logging.getLogger("neurovia.user")
 
 
+def _normalise_track_identity(artist: object, title: object) -> tuple[str, str]:
+    """Build a provider-independent identity for a rejected song."""
+
+    def normalize(value: object) -> str:
+        text = str(value or "").casefold().replace("ё", "е")
+        return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+    return normalize(artist), normalize(title)
+
+
+def _is_explicit_music_rejection(value: str) -> bool:
+    """Accept only unambiguous rejection phrases after a result was delivered."""
+    normalized = " ".join(
+        re.sub(r"[^\w\s]", " ", str(value or "").casefold()).split()
+    )
+    return normalized in {
+        "не та песня",
+        "другая песня",
+        "другую песню",
+        "не то",
+        "не тот трек",
+        "другой трек",
+    }
+
+
+def _looks_like_non_music_request(value: str) -> bool:
+    """Recognize explicit non-music intents while a clue window is open."""
+    normalized = " ".join(
+        re.sub(r"[^\w\s]", " ", str(value or "").casefold()).split()
+    )
+    command_prefixes = (
+        "расскажи ", "пошути", "объясни ", "переведи ", "реши ",
+        "посчитай ", "напиши ", "составь ", "сделай ", "сгенерируй ",
+        "придумай ", "подскажи ", "посоветуй ", "сравни ", "рассчитай ",
+    )
+    markers = (
+        "анекдот", "погода", "курс валют", "курс доллара", "курс евро",
+        "биткоин", "акции", "цена ", "стоимость ", "рецепт",
+        "как приготовить", "где купить", "перевод", "реши задачу",
+        "что такое", "кто такой", "помоги мне", "новости",
+        "сколько времени", "который час", "как дела", "привет",
+        "здравствуй", "доброе утро", "спасибо", "пока", "hello", "hi",
+        "возможности", "очисти историю",
+    )
+    return normalized.startswith(command_prefixes) or any(
+        marker in normalized for marker in markers
+    )
+
+
 @dataclass
 class MusicSearchSession:
     """Tracks one cancellable music-search flow for a chat."""
@@ -70,11 +119,17 @@ class MusicSearchSession:
     guard_user_id: int | None = None
     guard_owner: str | None = None
     owner_id: int | None = None
+    mode: str = "search"
+    lyrics_mode: str = "lyrics"
+    rejected_track_ids: set[str] = field(default_factory=set)
+    rejected_tracks: set[tuple[str, str]] = field(default_factory=set)
+    awaiting_clue_expires_at: float | None = None
     guard_reserved: bool = False
     upload_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 SESSION_TTL_SECONDS = 30 * 60
+AWAITING_CLUE_TTL_SECONDS = 3 * 60
 ANONYMOUS_SESSION_KEY_OFFSET = 1 << 62
 LYRICS_PAGE_MAX_CHARS = 1100
 LYRICS_INPUT_MAX_CHARS = 20000
@@ -602,6 +657,17 @@ def register_music_handlers(
                 return None
 
             now = time.monotonic()
+            if (
+                session.phase == "awaiting_clue"
+                and session.awaiting_clue_expires_at is not None
+                and now >= session.awaiting_clue_expires_at
+            ):
+                session.phase = "completed"
+                session.awaiting_clue_expires_at = None
+                logger.info(
+                    "[MUSIC][SESSION][CLUE_WINDOW_EXPIRED] trace_id=%s chat=%s user=%s search=%s",
+                    session.trace_id, chat_id, session.owner_id, session.session_id,
+                )
             if now - session.last_activity >= SESSION_TTL_SECONDS:
                 sessions.pop(key, None)
                 session.cancel_event.set()
@@ -664,9 +730,28 @@ def register_music_handlers(
         actor_id: int | None = None,
         shutdown: bool = False,
         wait_timeout: float = 5.0,
+        clear_awaiting_clue: bool = False,
     ) -> bool:
-        """Invalidate sessions; shutdown returns whether all music workers joined."""
+        """Invalidate sessions or passivate a clue window; report shutdown completion."""
         nonlocal music_workers_shutdown
+        if clear_awaiting_clue:
+            if (
+                chat_id is None
+                or not isinstance(actor_id, int)
+                or isinstance(actor_id, bool)
+                or actor_id <= 0
+            ):
+                return False
+            with sessions_lock:
+                session = sessions.get(session_key(chat_id, actor_id))
+                if session is not None and session.phase == "awaiting_clue":
+                    session.phase = "completed"
+                    session.awaiting_clue_expires_at = None
+                    logger.info(
+                        "[MUSIC][SESSION][CLUE_WINDOW_CLEARED] trace_id=%s chat=%s user=%s search=%s reason=system_action",
+                        session.trace_id, chat_id, actor_id, session.session_id,
+                    )
+            return False
         with music_workers_lock:
             if shutdown:
                 music_workers_shutdown = True
@@ -753,6 +838,8 @@ def register_music_handlers(
         chat_id: int,
         clues: list[str],
         actor_id: int | None = None,
+        *,
+        mode: str = "search",
     ) -> MusicSearchSession:
         expired_sessions = []
         now = time.monotonic()
@@ -787,6 +874,7 @@ def register_music_handlers(
                 clues=clues[-5:],
                 owner_id=actor_id,
                 trace_id=trace_id_var.get(),
+                mode=mode,
             )
             sessions[key] = session
 
@@ -950,6 +1038,15 @@ def register_music_handlers(
             keyboard.add(types.InlineKeyboardButton(
                 "🎵 Продолжить песню",
                 callback_data=f"music_lyrics_continue_{track_id}_{page_index}_{scope_key[1]}",
+            ))
+        with sessions_lock:
+            active_session = sessions.get(scope_key)
+        if active_session is not None and active_session.candidates:
+            keyboard.add(types.InlineKeyboardButton(
+                "Не та песня?",
+                callback_data=(
+                    f"music_reject_{active_session.session_id}_{scope_key[1]}"
+                ),
             ))
         keyboard.add(types.InlineKeyboardButton("⬅️ В музыкальное меню", callback_data=f"music_menu_{scope_key[1]}"))
         return keyboard
@@ -1252,6 +1349,9 @@ def register_music_handlers(
                         getattr(sent_message, "message_id", "unknown"),
                     )
                     session.phase = "awaiting_clue"
+                    session.awaiting_clue_expires_at = (
+                        time.monotonic() + AWAITING_CLUE_TTL_SECONDS
+                    )
                     return
 
                 # Never download automatically: show up to five options and
@@ -1279,6 +1379,88 @@ def register_music_handlers(
                     )
 
         start_music_worker(worker, name=f"music-audio-search-{chat_id}-{session.session_id}", chat_id=chat_id, session=session)
+
+    def deliver_lyrics_record(
+        chat_id: int,
+        actor_id: int,
+        scope_key: tuple[int, int],
+        session: MusicSearchSession,
+        record: dict,
+        mode: str,
+        *,
+        message_id: int | None = None,
+    ) -> bool:
+        """Paginate, cache and display a previously resolved lyric record."""
+        lyrics_text = lyrics_service._plain_lyrics(record)
+        pages = split_lyrics_pages(lyrics_text)
+        if not pages:
+            log_lyrics_event(
+                chat_id, actor_id,
+                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "not_found", session=session,
+                track_id=str(record.get("id") or "-"),
+                reason="record_has_no_usable_lyrics",
+            )
+            bot.send_message(
+                chat_id,
+                "😕 Не удалось найти текст песни. Попробуй другую песню или пришли фрагмент текста.",
+            )
+            return False
+
+        track_id = str(record.get("id") or "")
+        if not track_id:
+            log_lyrics_event(
+                chat_id, actor_id,
+                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "failed", session=session, reason="lyrics_record_missing_id",
+            )
+            bot.send_message(
+                chat_id,
+                "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.",
+            )
+            return False
+
+        session.candidates = [{
+            "id": track_id,
+            "artist": str(record.get("artistName") or "").strip(),
+            "title": str(record.get("trackName") or "").strip(),
+        }]
+        first_page = 0
+        if mode == "lyrics":
+            music_pending.pop(scope_key, None)
+        else:
+            terms = record.get("_query_terms") or {}
+            fragment = terms.get("lyric_fragment")
+            if fragment:
+                normalized_fragment = " ".join(fragment.casefold().split())
+                for index, page in enumerate(pages):
+                    if normalized_fragment in " ".join(page.casefold().split()):
+                        first_page = min(index + 1, len(pages) - 1)
+                        break
+
+        _store_lyrics_state(
+            scope_key,
+            track_id,
+            pages,
+            (
+                f"{record.get('artistName') or 'Неизвестный исполнитель'} — "
+                f"{record.get('trackName') or 'Без названия'}"
+            ),
+            mode or "lyrics",
+            last_page=first_page,
+        )
+        show_lyrics_page(
+            chat_id, scope_key, track_id, first_page, message_id=message_id
+        )
+        log_lyrics_event(
+            chat_id, actor_id,
+            "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+            "success", session=session, track_id=track_id,
+            page=first_page + 1, total_pages=len(pages),
+        )
+        session.phase = "completed"
+        session.awaiting_clue_expires_at = None
+        return True
 
     def run_lyrics_search(
         chat_id: int,
@@ -1326,7 +1508,12 @@ def register_music_handlers(
                 )
                 candidates = [
                     item for item in candidates
-                    if item.get("artist") and item.get("title")
+                    if item.get("artist")
+                    and item.get("title")
+                    and (
+                        _normalise_track_identity(item.get("artist"), item.get("title"))
+                        not in session.rejected_tracks
+                    )
                 ][:7]
 
                 # If Genius cannot verify a candidate, ask LRCLIB for a
@@ -1351,16 +1538,53 @@ def register_music_handlers(
                         if isinstance(lrclib_record, dict):
                             artist = str(lrclib_record.get("artistName") or "").strip()
                             title = str(lrclib_record.get("trackName") or "").strip()
-                            if artist and title:
+                            if (
+                                artist
+                                and title
+                                and str(lrclib_record.get("id") or "")
+                                not in session.rejected_track_ids
+                                and _normalise_track_identity(artist, title)
+                                not in session.rejected_tracks
+                            ):
                                 source_url = str(
                                     lrclib_record.get("source_url") or ""
                                 ).strip()
                                 candidates = [{
+                                    "id": str(lrclib_record.get("id") or ""),
                                     "artist": artist,
                                     "title": title,
                                     "url": source_url,
                                     "source": "lrclib",
                                 }]
+
+                if (
+                    len(candidates) > 1
+                    or (
+                        len(candidates) == 1
+                        and float(candidates[0].get("_match_score", 1.0)) < 0.80
+                    )
+                ):
+                    session.candidates = candidates[:5]
+                    session.phase = "song_candidates"
+                    keyboard = types.InlineKeyboardMarkup(row_width=1)
+                    for index, candidate in enumerate(session.candidates):
+                        label = f"{candidate['artist']} — {candidate['title']}"
+                        if len(label) > 60:
+                            label = label[:57].rstrip() + "…"
+                        keyboard.add(types.InlineKeyboardButton(
+                            label,
+                            callback_data=f"song_{session.session_id}_{index}",
+                        ))
+                    bot.send_message(
+                        chat_id,
+                        "Нашёл несколько возможных совпадений. Выбери нужную песню:",
+                        reply_markup=keyboard,
+                    )
+                    logger.info(
+                        "[MUSIC][LYRICS][SELECTION_REQUIRED] candidates=%s chat=%s search=%s",
+                        len(session.candidates), chat_id, session.session_id,
+                    )
+                    return
 
                 if candidates:
                     session.candidates = candidates[:5]
@@ -1621,6 +1845,243 @@ def register_music_handlers(
             raise
         run_lyrics_search(chat_id, session, query)
 
+    def find_genius_lyric_candidates(
+        query: str,
+        session: MusicSearchSession,
+    ) -> list[tuple[str, str, str, dict]]:
+        """Convert verified Genius lyric hits into selectable lyric records."""
+        search_method = getattr(lyrics_service, "search", None)
+        if not callable(search_method):
+            return []
+        result = search_method(
+            query,
+            context=format_music_clues_context(session.clues[:-1]),
+            cancel_event=session.cancel_event,
+            force_lyric_search=True,
+        )
+        if not isinstance(result, dict):
+            return []
+        candidates = []
+        for item in result.get("candidates", [])[:5]:
+            score = float(item.get("_match_score") or 0.0)
+            lyrics = item.get("_verified_lyrics")
+            artist = str(item.get("artist") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if score < 0.60 or not lyrics or not artist or not title:
+                continue
+            record_id = "genius:" + str(
+                item.get("url") or f"{_normalise_track_identity(artist, title)}"
+            )
+            record = {
+                "id": record_id,
+                "trackName": title,
+                "artistName": artist,
+                "plainLyrics": lyrics,
+                "provider": "GENIUS",
+                "source_url": str(item.get("url") or ""),
+                "_match_score": score,
+                "_query_terms": {"lyric_fragment": query},
+            }
+            candidates.append((artist, title, "GENIUS", record))
+        return candidates
+
+    def run_explicit_lyrics_search(
+        chat_id: int,
+        session: MusicSearchSession,
+        query: str,
+    ) -> None:
+        """Resolve a lyrics-mode refinement without entering audio discovery."""
+        actor_id = session.owner_id
+        scope_key = session_key(chat_id, actor_id)
+        mode = session.lyrics_mode
+        set_session_id(session.session_id)
+
+        def worker() -> None:
+            try:
+                if not is_current(chat_id, session):
+                    return
+                record = lyrics_service.find_lyrics_record(
+                    query,
+                    cancel_event=session.cancel_event,
+                    require_lyrics=True,
+                )
+                if not is_current(chat_id, session):
+                    return
+                if isinstance(record, dict):
+                    identity = _normalise_track_identity(
+                        record.get("artistName"), record.get("trackName")
+                    )
+                    if (
+                        str(record.get("id") or "") not in session.rejected_track_ids
+                        and identity not in session.rejected_tracks
+                    ):
+                        deliver_lyrics_record(
+                            chat_id, actor_id, scope_key, session, record, mode
+                        )
+                        return
+
+                find_candidates = getattr(
+                    lyrics_service, "find_lyrics_candidates", None
+                )
+                candidates = []
+                if callable(find_candidates):
+                    try:
+                        candidates = find_candidates(
+                            query,
+                            limit=5,
+                            cancel_event=session.cancel_event,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[MUSIC][LYRICS][CANDIDATES_FAILED] trace_id=%s chat=%s session=%s",
+                            session.trace_id, chat_id, session.session_id,
+                            exc_info=True,
+                        )
+                if not candidates:
+                    try:
+                        candidates = find_genius_lyric_candidates(query, session)
+                    except Exception:
+                        logger.warning(
+                            "[MUSIC][LYRICS][GENIUS_CANDIDATES_FAILED] trace_id=%s chat=%s session=%s",
+                            session.trace_id, chat_id, session.session_id,
+                            exc_info=True,
+                        )
+                if not is_current(chat_id, session):
+                    return
+                candidates = [
+                    candidate for candidate in candidates
+                    if (
+                        str(candidate[3].get("id") or "") not in session.rejected_track_ids
+                        and _normalise_track_identity(candidate[0], candidate[1])
+                        not in session.rejected_tracks
+                    )
+                ]
+                if (
+                    len(candidates) == 1
+                    and float(candidates[0][3].get("_match_score", 1.0)) >= 0.80
+                ):
+                    deliver_lyrics_record(
+                        chat_id, actor_id, scope_key, session,
+                        candidates[0][3], mode,
+                    )
+                    return
+                if candidates:
+                    session.candidates = [
+                        {
+                            "artist": artist,
+                            "title": title,
+                            "source": source,
+                            "record": candidate_record,
+                        }
+                        for artist, title, source, candidate_record in candidates[:5]
+                    ]
+                    session.phase = "lyrics_candidates"
+                    keyboard = types.InlineKeyboardMarkup(row_width=1)
+                    for index, candidate in enumerate(session.candidates):
+                        label = f"{candidate['artist']} — {candidate['title']}"
+                        if len(label) > 60:
+                            label = label[:57].rstrip() + "…"
+                        keyboard.add(types.InlineKeyboardButton(
+                            label,
+                            callback_data=(
+                                f"music_lyrics_candidate_{session.session_id}_"
+                                f"{index}_{actor_id}"
+                            ),
+                        ))
+                    bot.send_message(
+                        chat_id,
+                        "Нашёл несколько песен с таким названием. Выбери нужного исполнителя:",
+                        reply_markup=keyboard,
+                    )
+                    log_lyrics_event(
+                        chat_id, actor_id,
+                        "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                        "ambiguous", session=session,
+                        reason="user_selection_required",
+                    )
+                    return
+
+                log_lyrics_event(
+                    chat_id, actor_id,
+                    "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                    "not_found", session=session,
+                    reason="no_confident_lyrics_match",
+                )
+                bot.send_message(
+                    chat_id,
+                    "😕 Не удалось найти текст песни. Попробуй ещё раз: напиши название песни и исполнителя или отправь несколько слов из её текста.",
+                )
+            except Exception as exc:
+                log_lyrics_event(
+                    chat_id, actor_id,
+                    "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                    "failed", session=session,
+                    reason="lyrics_refinement_failed",
+                    error_type=type(exc).__name__,
+                )
+                logger.exception(
+                    "[MUSIC][LYRICS][REFINEMENT_FAILED] trace_id=%s chat=%s session=%s",
+                    session.trace_id, chat_id, session.session_id,
+                )
+                if is_current(chat_id, session):
+                    bot.send_message(
+                        chat_id,
+                        "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.",
+                    )
+            finally:
+                clear_search_status(chat_id, session)
+
+        if not start_music_worker(
+            worker,
+            name=f"lyrics-refinement-{chat_id}-{session.session_id}",
+            chat_id=chat_id,
+            session=session,
+        ):
+            log_lyrics_event(
+                chat_id, actor_id,
+                "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                "failed", session=session,
+                reason="music_worker_rejected",
+            )
+            clear_search_status(chat_id, session)
+
+    def remember_rejected_candidate(session: MusicSearchSession) -> None:
+        """Persist the current result identity before requesting a replacement clue."""
+        rejected = session.candidates[0] if session.candidates else None
+        if not isinstance(rejected, dict):
+            return
+        rejected_id = rejected.get("id")
+        if rejected_id is not None:
+            session.rejected_track_ids.add(str(rejected_id))
+        artist = str(
+            rejected.get("artist") or rejected.get("artistName") or ""
+        ).strip()
+        title = str(
+            rejected.get("title") or rejected.get("trackName") or ""
+        ).strip()
+        if artist and title:
+            session.rejected_tracks.add(
+                _normalise_track_identity(artist, title)
+            )
+
+    def activate_awaiting_clue(
+        chat_id: int,
+        session: MusicSearchSession,
+        *,
+        send_prompt: bool = True,
+    ) -> None:
+        """Open a bounded three-minute window for one explicit music refinement."""
+        session.phase = "awaiting_clue"
+        session.awaiting_clue_expires_at = (
+            time.monotonic() + AWAITING_CLUE_TTL_SECONDS
+        )
+        if send_prompt:
+            bot.send_message(
+                chat_id,
+                "Понял, это не та песня. Пришли ещё одну строчку или имя исполнителя — "
+                "добавлю к предыдущей подсказке. Окно уточнения действует 3 минуты.",
+            )
+
     def handle_music_refinement(
         chat_id: int,
         user_text: str,
@@ -1652,6 +2113,38 @@ def register_music_handlers(
         if session is None:
             return False
 
+        feedback_requested = (
+            _is_explicit_music_rejection(user_text)
+            if session.phase in {"completed", "awaiting_clue"}
+            else is_music_feedback_only(user_text)
+        )
+        if session.phase == "completed":
+            if not feedback_requested:
+                return False
+            remember_rejected_candidate(session)
+            notify_admitted()
+            activate_awaiting_clue(chat_id, session)
+            return True
+
+        if session.phase == "awaiting_clue":
+            if feedback_requested:
+                remember_rejected_candidate(session)
+                notify_admitted()
+                activate_awaiting_clue(chat_id, session)
+                return True
+            if (
+                user_text.startswith("/")
+                or user_text in SYSTEM_REPLY_BUTTONS
+                or _looks_like_non_music_request(user_text)
+            ):
+                session.phase = "completed"
+                session.awaiting_clue_expires_at = None
+                logger.info(
+                    "[MUSIC][SESSION][CLUE_WINDOW_CLEARED] trace_id=%s chat=%s user=%s search=%s reason=non_music_input",
+                    session.trace_id, chat_id, actor_id, session.session_id,
+                )
+                return False
+
         if user_text.strip().casefold() in {"назад", "отмена"}:
             cancel_music_search(chat_id, actor_id=actor_id)
             notify_admitted()
@@ -1659,7 +2152,7 @@ def register_music_handlers(
             return True
 
         artist_query = extract_artist_search_query(user_text)
-        if artist_query:
+        if artist_query and session.mode != "lyrics":
             guard_id, allowed = acquire_music_request(chat_id, actor_id, len(user_text or ""))
             if not allowed:
                 return True
@@ -1687,7 +2180,7 @@ def register_music_handlers(
         # Version requests such as "speed up" refine the active music search.
         # Route them here instead of sending them to the general AI handler,
         # which could classify them as a new search and replace the old session.
-        variant = detect_music_variant(user_text)
+        variant = detect_music_variant(user_text) if session.mode != "lyrics" else None
         if variant:
             clues = list(session.clues)
             if clues:
@@ -1797,13 +2290,10 @@ def register_music_handlers(
             # The search keeps running while the message is handled by the AI.
             return False
 
-        if is_music_feedback_only(user_text):
+        if feedback_requested:
+            remember_rejected_candidate(session)
             notify_admitted()
-            session.phase = "awaiting_clue"
-            bot.send_message(
-                chat_id,
-                "Понял, это не та песня. Пришли ещё одну строчку или имя исполнителя — добавлю к предыдущей подсказке.",
-            )
+            activate_awaiting_clue(chat_id, session)
             return True
 
         clue = clean_music_clue(user_text)
@@ -1821,7 +2311,12 @@ def register_music_handlers(
         if not allowed:
             return True
         notify_admitted()
-        new_session = create_session(chat_id, clues, actor_id=actor_id)
+        new_session = create_session(
+            chat_id, clues, actor_id=actor_id, mode=session.mode
+        )
+        new_session.lyrics_mode = session.lyrics_mode
+        new_session.rejected_track_ids = set(session.rejected_track_ids)
+        new_session.rejected_tracks = set(session.rejected_tracks)
         new_session.guard_user_id = guard_id
         set_session_id(new_session.session_id)
         query = new_session.clues[-1]
@@ -1840,7 +2335,10 @@ def register_music_handlers(
         except Exception:
             release_unowned_session_guard(new_session)
             raise
-        run_lyrics_search(chat_id, new_session, query)
+        if new_session.mode == "lyrics":
+            run_explicit_lyrics_search(chat_id, new_session, query)
+        else:
+            run_lyrics_search(chat_id, new_session, query)
         return True
 
     @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("song_")))
@@ -1882,6 +2380,7 @@ def register_music_handlers(
         session.guard_user_id = guard_id
 
         song = session.candidates[index]
+        session.candidates = [song]
         logger.info(
             "Выбран вариант песни из списка совпадений. Чат: %s, поиск: %s, вариант: %s.",
             chat_id,
@@ -2151,6 +2650,9 @@ def register_music_handlers(
                             )
                         else:
                             session.phase = "awaiting_clue"
+                            session.awaiting_clue_expires_at = (
+                                time.monotonic() + AWAITING_CLUE_TTL_SECONDS
+                            )
                             logger.warning(
                                 "Скачивание не удалось, альтернативных источников нет. Чат: %s, поиск: %s.",
                                 chat_id,
@@ -2252,9 +2754,14 @@ def register_music_handlers(
                                     # A cleanup error must never make the same track
                                     # appear selectable for an automatic retry.
                                     session.audio_results.clear()
-                                    session.candidates.clear()
                                     session.results_message_id = None
-                                    session.phase = "awaiting_clue"
+                                    session.candidates = [{
+                                        "id": str(track.get("id") or track.get("track_id") or ""),
+                                        "artist": str(track.get("artist") or "").strip(),
+                                        "title": str(track.get("title") or "").strip(),
+                                    }]
+                                    session.phase = "completed"
+                                    session.awaiting_clue_expires_at = None
                 finally:
                     music_upload_semaphore.release()
 
@@ -2280,6 +2787,26 @@ def register_music_handlers(
                     message_id=getattr(sent_audio, "message_id", None),
                     attempt_id=attempt_id,
                 )
+                if is_current(chat_id, session):
+                    reject_markup = types.InlineKeyboardMarkup().add(
+                        types.InlineKeyboardButton(
+                            "Не та песня?",
+                            callback_data=(
+                                f"music_reject_{session.session_id}_{session.owner_id}"
+                            ),
+                        )
+                    )
+                    try:
+                        bot.send_message(
+                            chat_id,
+                            "Если это не та песня, нажми кнопку — попрошу другую подсказку.",
+                            reply_markup=reject_markup,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[MUSIC][SESSION][REJECT_BUTTON_FAILED] trace_id=%s chat=%s search=%s",
+                            session.trace_id, chat_id, session.session_id, exc_info=True,
+                        )
                 clear_search_status(chat_id, session)
                 delete_music_screen(chat_id, actor_id=session.owner_id or 0)
                 try:
@@ -2320,6 +2847,9 @@ def register_music_handlers(
                         # ambiguous upload. The user must verify delivery and
                         # start a fresh search if the audio did not arrive.
                         session.phase = "awaiting_clue"
+                        session.awaiting_clue_expires_at = (
+                            time.monotonic() + AWAITING_CLUE_TTL_SECONDS
+                        )
                         bot.send_message(
                             chat_id,
                             "Telegram не подтвердил результат отправки. Файл мог уже прийти — "
@@ -2460,6 +2990,12 @@ def register_music_handlers(
         scope_key = session_key(chat_id, actor_id)
         # Switch input routing before performing the menu action.
         music_pending.pop(scope_key, None)
+        if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0:
+            cancel_music_search(
+                chat_id,
+                actor_id=actor_id,
+                clear_awaiting_clue=True,
+            )
         if (
             cancel_popular_search is not None
             and isinstance(actor_id, int)
@@ -2584,7 +3120,10 @@ def register_music_handlers(
             else "запрос продолжения песни"
         )
         user_logger.info(log_incoming(message, action_label))
-        session = create_session(chat_id, [supplied_text], actor_id=actor_id)
+        session = create_session(
+            chat_id, [supplied_text], actor_id=actor_id, mode="lyrics"
+        )
+        session.lyrics_mode = mode
         log_lyrics_event(
             chat_id, actor_id,
             "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
@@ -2631,6 +3170,95 @@ def register_music_handlers(
                     )
                     return
                 if not isinstance(record, dict):
+                    find_candidates = getattr(
+                        lyrics_service, "find_lyrics_candidates", None
+                    )
+                    candidates = []
+                    if callable(find_candidates):
+                        try:
+                            candidates = find_candidates(
+                                supplied_text,
+                                limit=5,
+                                cancel_event=session.cancel_event,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[MUSIC][LYRICS][CANDIDATES_FAILED] trace_id=%s chat=%s session=%s",
+                                session.trace_id, chat_id, session.session_id,
+                                exc_info=True,
+                            )
+                    if not candidates:
+                        try:
+                            candidates = find_genius_lyric_candidates(
+                                supplied_text, session
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[MUSIC][LYRICS][GENIUS_CANDIDATES_FAILED] trace_id=%s chat=%s session=%s",
+                                session.trace_id, chat_id, session.session_id,
+                                exc_info=True,
+                            )
+                    if not is_current(chat_id, session):
+                        return
+                    candidates = [
+                        candidate for candidate in candidates
+                        if (
+                            str(candidate[3].get("id") or "") not in session.rejected_track_ids
+                            and _normalise_track_identity(candidate[0], candidate[1])
+                            not in session.rejected_tracks
+                        )
+                    ]
+                    if (
+                        len(candidates) == 1
+                        and float(candidates[0][3].get("_match_score", 1.0)) >= 0.80
+                    ):
+                        deliver_lyrics_record(
+                            chat_id,
+                            actor_id,
+                            scope_key,
+                            session,
+                            candidates[0][3],
+                            mode,
+                        )
+                        return
+                    if candidates:
+                        session.candidates = [
+                            {
+                                "artist": artist,
+                                "title": title,
+                                "source": source,
+                                "record": candidate_record,
+                            }
+                            for artist, title, source, candidate_record in candidates[:5]
+                        ]
+                        session.phase = "lyrics_candidates"
+                        keyboard = types.InlineKeyboardMarkup(row_width=1)
+                        for index, candidate in enumerate(session.candidates):
+                            label = (
+                                f"{candidate['artist']} — {candidate['title']}"
+                            )
+                            if len(label) > 60:
+                                label = label[:57].rstrip() + "…"
+                            keyboard.add(types.InlineKeyboardButton(
+                                label,
+                                callback_data=(
+                                    f"music_lyrics_candidate_{session.session_id}_"
+                                    f"{index}_{actor_id}"
+                                ),
+                            ))
+                        bot.send_message(
+                            chat_id,
+                            "Нашёл несколько песен с таким названием. Выбери нужного исполнителя:",
+                            reply_markup=keyboard,
+                        )
+                        log_lyrics_event(
+                            chat_id, actor_id,
+                            "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
+                            "ambiguous", session=session,
+                            reason="user_selection_required",
+                        )
+                        return
+
                     log_lyrics_event(
                         chat_id, actor_id,
                         "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
@@ -2646,61 +3274,84 @@ def register_music_handlers(
                     bot.send_message(chat_id, not_found_text)
                     return
 
-                lyrics_text = lyrics_service._plain_lyrics(record)
-                pages = split_lyrics_pages(lyrics_text)
-                if not pages:
-                    log_lyrics_event(
-                        chat_id, actor_id,
-                        "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
-                        "not_found", session=session,
-                        track_id=str(record.get("id") or "-"),
-                        reason="record_has_no_usable_lyrics",
-                    )
-                    bot.send_message(chat_id, "😕 Не удалось найти текст песни. Попробуй другую песню или пришли фрагмент текста.")
-                    return
-
-                track_id = str(record.get("id") or "")
-                if not track_id:
-                    log_lyrics_event(
-                        chat_id, actor_id,
-                        "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
-                        "failed", session=session, reason="lyrics_record_missing_id",
-                    )
-                    bot.send_message(chat_id, "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.")
-                    return
-                cache_key = lyrics_key(scope_key, track_id)
-                first_page = 0
-                if mode == "lyrics":
-                    music_pending.pop(scope_key, None)
-                else:
-                    terms = record.get("_query_terms") or {}
-                    fragment = terms.get("lyric_fragment")
-                    if fragment:
-                        normalized_fragment = " ".join(fragment.casefold().split())
-                        for index, page in enumerate(pages):
-                            if normalized_fragment in " ".join(page.casefold().split()):
-                                first_page = min(index + 1, len(pages) - 1)
-                                break
-                _store_lyrics_state(
-                    scope_key,
-                    track_id,
-                    pages,
-                    (
-                        f"{record.get('artistName') or 'Неизвестный исполнитель'} — "
-                        f"{record.get('trackName') or 'Без названия'}"
-                    ),
-                    mode or "lyrics",
-                    last_page=first_page,
+                identity = _normalise_track_identity(
+                    record.get("artistName"), record.get("trackName")
                 )
+                if (
+                    str(record.get("id") or "") in session.rejected_track_ids
+                    or identity in session.rejected_tracks
+                ):
+                    record = None
+                if record is None:
+                    # Continue below through the candidate-selection path on a rejected result.
+                    find_candidates = getattr(
+                        lyrics_service, "find_lyrics_candidates", None
+                    )
+                    candidates = (
+                        find_candidates(
+                            supplied_text,
+                            limit=5,
+                            cancel_event=session.cancel_event,
+                        )
+                        if callable(find_candidates) else []
+                    )
+                    if not candidates:
+                        candidates = find_genius_lyric_candidates(
+                            supplied_text, session
+                        )
+                    candidates = [
+                        candidate for candidate in candidates
+                        if (
+                            str(candidate[3].get("id") or "") not in session.rejected_track_ids
+                            and _normalise_track_identity(candidate[0], candidate[1])
+                            not in session.rejected_tracks
+                        )
+                    ]
+                    if candidates:
+                        session.candidates = [
+                            {
+                                "artist": artist,
+                                "title": title,
+                                "source": source,
+                                "record": candidate_record,
+                            }
+                            for artist, title, source, candidate_record in candidates[:5]
+                        ]
+                        session.phase = "lyrics_candidates"
+                        keyboard = types.InlineKeyboardMarkup(row_width=1)
+                        for index, candidate in enumerate(session.candidates):
+                            label = f"{candidate['artist']} — {candidate['title']}"
+                            if len(label) > 60:
+                                label = label[:57].rstrip() + "…"
+                            keyboard.add(types.InlineKeyboardButton(
+                                label,
+                                callback_data=(
+                                    f"music_lyrics_candidate_{session.session_id}_"
+                                    f"{index}_{actor_id}"
+                                ),
+                            ))
+                        bot.send_message(
+                            chat_id,
+                            "Нашёл несколько песен с таким названием. Выбери нужного исполнителя:",
+                            reply_markup=keyboard,
+                        )
+                    else:
+                        bot.send_message(
+                            chat_id,
+                            "😕 Не удалось найти другой текст. Пришли ещё одну строчку или уточни исполнителя.",
+                        )
+                    return
 
                 try:
-                    show_lyrics_page(chat_id, scope_key, track_id, first_page)
+                    deliver_lyrics_record(
+                        chat_id, actor_id, scope_key, session, record, mode
+                    )
                 except Exception as exc:
+                    track_id = str(record.get("id") or "-")
                     log_lyrics_event(
                         chat_id, actor_id,
                         "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
                         "failed", session=session, track_id=track_id,
-                        page=first_page + 1, total_pages=len(pages),
                         reason="telegram_delivery_failed",
                         error_type=type(exc).__name__,
                     )
@@ -2711,15 +3362,11 @@ def register_music_handlers(
                     try:
                         bot.send_message(chat_id, "⚠️ Не получилось отправить текст. Попробуй ещё раз немного позже.")
                     except Exception:
-                        logger.warning("[MUSIC][LYRICS][ERROR_NOTICE_FAILED] trace_id=%s chat=%s",
-                                       session.trace_id, chat_id, exc_info=True)
+                        logger.warning(
+                            "[MUSIC][LYRICS][ERROR_NOTICE_FAILED] trace_id=%s chat=%s",
+                            session.trace_id, chat_id, exc_info=True,
+                        )
                     return
-                log_lyrics_event(
-                    chat_id, actor_id,
-                    "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
-                    "success", session=session, track_id=track_id,
-                    page=first_page + 1, total_pages=len(pages),
-                )
             except Exception as exc:
                 log_lyrics_event(
                     chat_id, actor_id,
@@ -2824,6 +3471,129 @@ def register_music_handlers(
         with sessions_lock:
             current_message_id = music_ui_messages.get(scope_key)
             current_ui_state = music_ui_states.get(scope_key)
+
+        if action.startswith("reject_"):
+            try:
+                session_raw, owner_raw = action.removeprefix("reject_").split("_", 1)
+                session_id = int(session_raw)
+                owner_id = int(owner_raw)
+            except (TypeError, ValueError):
+                safe_answer_callback_query(bot, call.id)
+                return
+            if owner_id != actor_id:
+                safe_answer_callback_query(bot, call.id)
+                return
+            session = current_session(
+                chat_id, session_id, actor_id=actor_id
+            )
+            if session is None or session.phase != "completed":
+                safe_answer_callback_query(
+                    bot, call.id, text="Окно уточнения уже закрыто."
+                )
+                try:
+                    bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=call.message.message_id,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    logger.debug(
+                        "[MUSIC][SESSION][EXPIRED_REJECT_BUTTON_REMOVE_FAILED] chat=%s",
+                        chat_id, exc_info=True,
+                    )
+                return
+            record_user_callback(call)
+            remember_rejected_candidate(session)
+            activate_awaiting_clue(chat_id, session)
+            safe_answer_callback_query(bot, call.id)
+            try:
+                bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=call.message.message_id,
+                    reply_markup=None,
+                )
+            except Exception:
+                logger.debug(
+                    "[MUSIC][SESSION][REJECT_BUTTON_REMOVE_FAILED] chat=%s",
+                    chat_id, exc_info=True,
+                )
+            return
+
+        if action.startswith("lyrics_candidate_"):
+            try:
+                session_raw, index_raw, owner_raw = (
+                    action.removeprefix("lyrics_candidate_").split("_", 2)
+                )
+                session_id = int(session_raw)
+                candidate_index = int(index_raw)
+                owner_id = int(owner_raw)
+            except (TypeError, ValueError):
+                safe_answer_callback_query(bot, call.id)
+                return
+            if owner_id != actor_id:
+                safe_answer_callback_query(bot, call.id)
+                return
+            session = current_session(
+                chat_id, session_id, actor_id=actor_id
+            )
+            if (
+                session is None
+                or session.phase != "lyrics_candidates"
+                or not 0 <= candidate_index < len(session.candidates)
+            ):
+                safe_answer_callback_query(
+                    bot, call.id, text="Этот список уже устарел. Запусти поиск заново."
+                )
+                return
+
+            candidate = session.candidates[candidate_index]
+            record = candidate.get("record")
+            if not isinstance(record, dict):
+                safe_answer_callback_query(
+                    bot, call.id, text="Не удалось открыть этот вариант."
+                )
+                return
+            with sessions_lock:
+                if (
+                    sessions.get(session_storage_key(chat_id, session)) is not session
+                    or session.phase != "lyrics_candidates"
+                ):
+                    safe_answer_callback_query(
+                        bot, call.id, text="Этот список уже устарел."
+                    )
+                    return
+                session.phase = "lyrics_candidate_selected"
+
+            safe_answer_callback_query(bot, call.id)
+            record_user_callback(call)
+            try:
+                deliver_lyrics_record(
+                    chat_id,
+                    actor_id,
+                    scope_key,
+                    session,
+                    record,
+                    session.lyrics_mode,
+                    message_id=call.message.message_id,
+                )
+            except Exception as exc:
+                log_lyrics_event(
+                    chat_id, actor_id,
+                    "lyrics_lookup" if session.lyrics_mode == "lyrics" else "lyrics_continue_lookup",
+                    "failed", session=session,
+                    track_id=str(record.get("id") or "-"),
+                    reason="selected_candidate_delivery_failed",
+                    error_type=type(exc).__name__,
+                )
+                logger.warning(
+                    "[MUSIC][LYRICS][CANDIDATE_DELIVERY_FAILED] trace_id=%s chat=%s session=%s",
+                    session.trace_id, chat_id, session.session_id, exc_info=True,
+                )
+                bot.send_message(
+                    chat_id,
+                    "⚠️ Не получилось отправить текст. Попробуй ещё раз немного позже.",
+                )
+            return
 
         if action.startswith("lyrics_page_"):
             try:

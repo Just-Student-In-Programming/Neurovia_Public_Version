@@ -562,3 +562,103 @@ def test_successful_history_compaction_schedules_remaining_archive_batches():
         service.shutdown()
 
     assert len(calls) == 2
+
+
+
+def test_postprocess_removes_horizontal_rules_for_all_roles():
+    source = "Первая мысль\n---\nВторая мысль\n*****\nТретья мысль\n- пункт\nслово-дефис"
+    result = AIService._postprocess_response(source, "friend")
+
+    assert result == (
+        "Первая мысль\n\nВторая мысль\n\nТретья мысль"
+        "\n- пункт\nслово-дефис"
+    )
+
+
+def test_postprocess_preserves_horizontal_rules_inside_code_fences():
+    fence = chr(96) * 3
+    source = f"До кода\n{fence}text\n---\n=====\n{fence}\nПосле кода"
+    result = AIService._postprocess_response(source, "coder")
+
+    assert result == source
+
+
+def test_postprocess_normalizes_before_math_formatting(monkeypatch):
+    from services import ai_service
+
+    captured = []
+    monkeypatch.setattr(
+        ai_service,
+        "format_math_response",
+        lambda text: captured.append(text) or text,
+    )
+    result = AIService._postprocess_response("Шаг 1\n---\nШаг 2", "math_tutor")
+
+    assert result == "Шаг 1\n\nШаг 2"
+    assert captured == [result]
+
+
+def test_postprocess_converts_markdown_tables_without_losing_values():
+    source = (
+        "| Имя | Возраст | Город |\n"
+        "|:---|---:|:---:|\n"
+        "| Алиса | 25 | Москва |\n"
+        "| Боб |  | Казань |\n"
+    )
+    result = AIService._postprocess_response(source, "friend")
+
+    assert "• **Алиса** — Возраст: 25; Город: Москва" in result
+    assert "• **Боб** — Город: Казань" in result
+    assert "|---" not in result
+    assert "25" in result and "Москва" in result and "Казань" in result
+
+
+def test_postprocess_does_not_convert_tables_inside_fenced_code():
+    fence = chr(96) * 3
+    source = (
+        "Пример:\n"
+        f"{fence}text\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n"
+        f"{fence}\n"
+    )
+    assert AIService._postprocess_response(source, "coder") == source
+
+
+def test_history_assistant_messages_are_normalized_before_model_context(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Ответ"))]
+        )
+
+    monkeypatch.setattr("services.ai_service.chat_completion", completion)
+
+    class History:
+        def get(self, _chat_id):
+            return [
+                {"role": "user", "content": "Сравни"},
+                {
+                    "role": "assistant",
+                    "content": "| Имя | Балл |\n|---|---|\n| Алиса | 10 |",
+                },
+            ]
+
+        def add_exchange(self, *_args, **_kwargs):
+            pass
+
+    AIService(client=object(), history_repository=History()).generate(
+        "Продолжи", chat_id=123
+    )
+    context = "\n".join(
+        str(item.get("content", ""))
+        for item in captured["messages"]
+        if item.get("role") != "system"
+    )
+    assert "• **Алиса** — Балл: 10" in context
+    assert "|---|" not in context

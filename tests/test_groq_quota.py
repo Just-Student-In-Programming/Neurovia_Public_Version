@@ -342,7 +342,7 @@ def test_quota_store_migrates_legacy_reservations_without_losing_usage(tmp_path)
             """
         )
 
-    store = SQLiteGroqQuotaStore(path)
+    SQLiteGroqQuotaStore(path)
     with sqlite3.connect(path) as connection:
         rows = connection.execute(
             """

@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 import requests
+from telebot.apihelper import ApiTelegramException
 
 import core.application as application_module
 from core.application import (
@@ -20,6 +21,19 @@ class FakeBot:
         self.stop_bot_calls = 0
         self.polling_calls = 0
         self.polling_kwargs = []
+        self.update_calls = []
+        self.delete_webhook_calls = []
+
+    def get_updates(self, **kwargs):
+        self.update_calls.append(kwargs)
+        return []
+
+    def send_message(self, chat_id, text):
+        return SimpleNamespace(chat=SimpleNamespace(id=chat_id), text=text)
+
+    def delete_webhook(self, **kwargs):
+        self.delete_webhook_calls.append(kwargs)
+        return True
 
     def get_me(self):
         return SimpleNamespace(
@@ -186,7 +200,7 @@ def test_polling_explicitly_requests_callback_updates(application):
         "callback_query",
         "my_chat_member",
     ]
-    assert bot.polling_kwargs[0]["skip_pending"] is True
+    assert bot.polling_kwargs[0]["skip_pending"] is False
     # Keep the HTTP read timeout above Telegram's long-polling wait.
     assert bot.polling_kwargs[0]["long_polling_timeout"] == 5
     assert bot.polling_kwargs[0]["timeout"] == 10
@@ -212,6 +226,7 @@ def test_polling_monitor_logs_connection_loss_once_and_confirms_recovery(caplog)
     monitor = _TelegramPollingConnectionMonitor(bot)
 
     assert monitor.install()
+    monitor.mark_polling_started()
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(_TelegramPollingNetworkError) as first_error:
@@ -229,6 +244,31 @@ def test_polling_monitor_logs_connection_loss_once_and_confirms_recovery(caplog)
     assert bot.calls == 3
 
 
+
+
+def test_polling_monitor_does_not_report_startup_flush_as_polling_ready(caplog):
+    bot = FakeUpdatesBot([[], []])
+    monitor = _TelegramPollingConnectionMonitor(bot)
+    monitor.install()
+
+    with caplog.at_level(logging.INFO):
+        assert bot.get_updates() == []
+        assert not any(
+            "telegram.polling.connected" in record.getMessage()
+            for record in caplog.records
+        )
+        monitor.mark_polling_started()
+        assert bot.get_updates() == []
+
+    monitor.close()
+
+    events = [
+        record.getMessage()
+        for record in caplog.records
+        if "telegram.polling.connected" in record.getMessage()
+    ]
+    assert events == ["telegram.polling.connected | get_updates_succeeded=true"]
+
 def test_polling_monitor_detects_network_error_wrapped_by_telegram_api_exception(caplog):
     network_error = requests.exceptions.ConnectionError("DNS resolution failed")
     api_error = RuntimeError("Telegram API request failed")
@@ -236,6 +276,7 @@ def test_polling_monitor_detects_network_error_wrapped_by_telegram_api_exception
     bot = FakeUpdatesBot([api_error, []])
     monitor = _TelegramPollingConnectionMonitor(bot)
     monitor.install()
+    monitor.mark_polling_started()
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(_TelegramPollingNetworkError) as raised:
@@ -296,6 +337,7 @@ def test_polling_monitor_starts_new_incident_after_recovery(caplog):
     bot = FakeUpdatesBot([first_error, [], second_error])
     monitor = _TelegramPollingConnectionMonitor(bot)
     monitor.install()
+    monitor.mark_polling_started()
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(_TelegramPollingNetworkError):
@@ -474,3 +516,167 @@ def test_dependent_services_remain_open_when_telegram_workers_fail_to_stop(monke
     cancel_music.assert_called_once()
     assert service.shutdown_calls == 0
     assert groq.close_calls == 0
+
+
+
+def _pending_message(chat_id, user_id, *, date, text="hello", is_bot=False):
+    return SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id, is_bot=is_bot),
+        date=date,
+        text=text,
+    )
+
+
+class PendingUpdatesBot:
+    def __init__(self, pages, send_effects=None):
+        self.pages = iter(pages)
+        self.send_effects = iter(send_effects or [])
+        self.get_updates_calls = []
+        self.sent_messages = []
+        self.delete_webhook_calls = []
+
+    def get_updates(self, **kwargs):
+        self.get_updates_calls.append(kwargs)
+        try:
+            return next(self.pages)
+        except StopIteration:
+            return []
+
+    def delete_webhook(self, **kwargs):
+        self.delete_webhook_calls.append(kwargs)
+        return True
+
+    def send_message(self, chat_id, text):
+        self.sent_messages.append((chat_id, text))
+        try:
+            effect = next(self.send_effects)
+        except StopIteration:
+            return True
+        if isinstance(effect, BaseException):
+            raise effect
+        return True
+
+
+def test_pending_updates_are_deduplicated_and_confirmed(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
+    bot = PendingUpdatesBot([[
+        SimpleNamespace(update_id=10, message=_pending_message(-100, 1, date=now - 10)),
+        SimpleNamespace(update_id=11, message=_pending_message(-100, 2, date=now - 9)),
+        SimpleNamespace(update_id=12, message=_pending_message(200, 3, date=now - 8)),
+    ]])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert [chat_id for chat_id, _ in bot.sent_messages] == [-100, 200]
+    assert bot.get_updates_calls[-1] == {
+        "offset": 13,
+        "limit": 100,
+        "timeout": 10,
+        "long_polling_timeout": 1,
+    }
+    assert bot.delete_webhook_calls == []
+
+
+def test_pending_updates_filter_old_silent_and_foreign_bot_commands(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    bot = PendingUpdatesBot([[
+        SimpleNamespace(update_id=1, message=_pending_message(1, 1, date=now - 12 * 3600 - 1)),
+        SimpleNamespace(update_id=2, message=_pending_message(-500, 2, date=now - 1)),
+        SimpleNamespace(update_id=3, message=_pending_message(3, 3, date=now - 1, text="/start@OtherBot")),
+        SimpleNamespace(update_id=4, message=_pending_message(4, 4, date=now - 1, is_bot=True)),
+        SimpleNamespace(update_id=5, message=_pending_message(5, 5, date=now - 1)),
+    ]])
+    app = Application(bot, FakeGroq(), FakeService())
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-500}))
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert [chat_id for chat_id, _ in bot.sent_messages] == [5]
+
+
+def test_pending_updates_skip_blocked_users_without_mutating_moderation(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    bot = PendingUpdatesBot([[
+        SimpleNamespace(update_id=1, message=_pending_message(1, 10, date=now - 1)),
+        SimpleNamespace(update_id=2, message=_pending_message(2, 20, date=now - 1)),
+    ]])
+    app = Application(
+        bot,
+        FakeGroq(),
+        FakeService(),
+        is_user_blocked=lambda user_id: user_id == 10,
+    )
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert [chat_id for chat_id, _ in bot.sent_messages] == [2]
+
+
+def test_pending_updates_continue_after_forbidden_notification(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
+    forbidden = ApiTelegramException(
+        "send_message",
+        SimpleNamespace(status_code=403),
+        {
+            "error_code": 403,
+            "description": "Forbidden: bot was blocked by the user",
+        },
+    )
+    bot = PendingUpdatesBot(
+        [[
+            SimpleNamespace(update_id=1, message=_pending_message(1, 10, date=now - 1)),
+            SimpleNamespace(update_id=2, message=_pending_message(2, 20, date=now - 1)),
+        ]],
+        send_effects=[forbidden, None],
+    )
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert [chat_id for chat_id, _ in bot.sent_messages] == [1, 2]
+
+
+
+def test_pending_updates_drop_backlog_when_safety_page_limit_is_reached(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
+    page = [
+        SimpleNamespace(
+            update_id=page_index * 100 + item_index,
+            message=_pending_message(
+                page_index * 100 + item_index,
+                page_index * 100 + item_index,
+                date=now - 1,
+            ),
+        )
+        for page_index in range(100)
+        for item_index in range(100)
+    ]
+    pages = [
+        page[index:index + 100]
+        for index in range(0, len(page), 100)
+    ]
+    # A non-empty final probe means the backlog exceeds the 10,000-update cap.
+    pages.append([
+        SimpleNamespace(
+            update_id=10_000,
+            message=_pending_message(10_000, 10_000, date=now - 1),
+        )
+    ])
+    bot = PendingUpdatesBot(pages)
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert len(bot.get_updates_calls) == 101
+    assert bot.delete_webhook_calls == [{"drop_pending_updates": True}]
+    assert len(bot.sent_messages) == 10_000

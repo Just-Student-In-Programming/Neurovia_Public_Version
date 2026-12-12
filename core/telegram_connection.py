@@ -70,6 +70,8 @@ class _TelegramPollingConnectionMonitor:
         self._connection_lost = False
         self._failure_count = 0
         self._seen_errors: dict[tuple[str, str], None] = {}
+        self._polling_started = False
+        self._polling_connected = False
 
     def install(self) -> bool:
         """Оборачивает get_updates конкретного экземпляра бота."""
@@ -100,6 +102,10 @@ class _TelegramPollingConnectionMonitor:
         self.bot.get_updates = monitored_get_updates
         self._telebot_logger.addFilter(self._log_filter)
         return True
+
+    def mark_polling_started(self) -> None:
+        """Разрешает readiness-событие только после начала штатного long polling."""
+        self._polling_started = True
 
     def close(self) -> None:
         """Восстанавливает метод бота и удаляет временный фильтр логов."""
@@ -138,6 +144,13 @@ class _TelegramPollingConnectionMonitor:
             )
 
     def _record_success(self) -> None:
+        if not self._polling_started:
+            return
+
+        if not self._polling_connected:
+            logger.info("telegram.polling.connected | get_updates_succeeded=true")
+            self._polling_connected = True
+
         if not self._connection_lost:
             return
 

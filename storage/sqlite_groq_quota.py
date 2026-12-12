@@ -325,7 +325,6 @@ class SQLiteGroqQuotaStore:
                     self._reject(connection, model, "tokens_per_day", self._seconds_to_midnight(now))
 
                 if state and state[1] is not None:
-                    observed_at = state[1]
                     observed_event_id = state[2] or 0
                     if state[5] is not None and state[5] > now and state[4] is not None:
                         if state[9] is None:

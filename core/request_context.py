@@ -2,12 +2,15 @@
 
 import contextvars
 import logging
+import re
 import threading
 import time
 import uuid
 
 from contextlib import contextmanager
 from functools import wraps
+
+from core.telegram_identity import get_bot_identity
 
 
 trace_id_var = contextvars.ContextVar("neurovia_trace_id", default="-")
@@ -20,6 +23,9 @@ request_rejected_var = contextvars.ContextVar("neurovia_request_rejected", defau
 deferred_actions_var = contextvars.ContextVar("neurovia_deferred_actions", default=None)
 
 _update_admission_handler = None
+_update_pre_admission_handler = None
+
+_COMMAND_ADDRESS_RE = re.compile(r"^/[A-Za-z0-9_]+@([A-Za-z0-9_]+)(?:\s|$)")
 
 
 def set_update_admission_handler(handler) -> None:
@@ -28,6 +34,34 @@ def set_update_admission_handler(handler) -> None:
     if handler is not None and not callable(handler):
         raise TypeError("update admission handler must be callable")
     _update_admission_handler = handler
+
+
+def set_update_pre_admission_handler(handler) -> None:
+    """Устанавливает фильтр, выполняемый до подписки, модерации и рейт-лимитов."""
+    global _update_pre_admission_handler
+    if handler is not None and not callable(handler):
+        raise TypeError("update pre-admission handler must be callable")
+    _update_pre_admission_handler = handler
+
+
+def _is_command_addressed_to_another_bot(update) -> bool:
+    """Определяет команды сообщений, явно адресованные другому Telegram-боту."""
+    if hasattr(update, "data") or getattr(update, "callback_query", None) is not None:
+        return False
+    text = _get_update_value(update, "text")
+    if not isinstance(text, str):
+        return False
+    match = _COMMAND_ADDRESS_RE.match(text)
+    if match is None:
+        return False
+
+    identity = get_bot_identity()
+    username = identity.username if identity is not None else None
+    if not username:
+        return False
+
+    target_username = match.group(1)
+    return target_username.casefold() != username.casefold()
 
 
 class RequestContextFilter(logging.Filter):
@@ -184,23 +218,75 @@ def wrap_bot_handler_registration(bot) -> None:
                     def contextual_callback(update, *callback_args, **callback_kwargs):
                         is_new_context = trace_id_var.get() == "-"
                         with request_context(update):
-                            if is_new_context and _update_admission_handler is not None:
+                            if is_new_context:
+                                preview = _get_update_preview(update)
+                                input_text = (
+                                    _get_update_value(update, "text")
+                                    or _get_update_value(update, "caption")
+                                )
+                                input_len = (
+                                    len(input_text)
+                                    if isinstance(input_text, str)
+                                    else 0
+                                )
+                                logging.getLogger("telegram.in").info(
+                                    "update.received | type=%s %s input_len=%s",
+                                    type(update).__name__,
+                                    preview[:240],
+                                    input_len,
+                                )
                                 try:
-                                    if not _update_admission_handler(update):
+                                    if _is_command_addressed_to_another_bot(update):
+                                        logging.getLogger("telegram.admission").debug(
+                                            "update.ignored_other_bot_command | command=%s",
+                                            str(_get_update_value(update, "text")).split(
+                                                maxsplit=1
+                                            )[0][:64],
+                                        )
+                                        discard_deferred_actions()
+                                        return None
+                                    if (
+                                        _update_pre_admission_handler is not None
+                                        and not _update_pre_admission_handler(update)
+                                    ):
+                                        discard_deferred_actions()
+                                        return None
+                                    if (
+                                        _update_admission_handler is not None
+                                        and not _update_admission_handler(update)
+                                    ):
                                         discard_deferred_actions()
                                         return None
                                 except Exception:
                                     logging.getLogger("telegram.admission").exception(
-                                        "update.admission_failed | update_type=%s",
+                                        "update.pre_admission_failed | update_type=%s",
                                         type(update).__name__,
                                     )
                                     return None
                             try:
+                                if is_new_context:
+                                    logging.getLogger("telegram.in").info(
+                                        "handler.started | handler=%s",
+                                        getattr(
+                                            callback,
+                                            "__qualname__",
+                                            callback.__class__.__name__,
+                                        ),
+                                    )
                                 result = callback(
                                     update,
                                     *callback_args,
                                     **callback_kwargs,
                                 )
+                                if is_new_context and not request_rejected_var.get():
+                                    logging.getLogger("telegram.in").info(
+                                        "update.dispatched | handler=%s",
+                                        getattr(
+                                            callback,
+                                            "__qualname__",
+                                            callback.__class__.__name__,
+                                        ),
+                                    )
                                 # Предупреждения о допуске отправляются только после
                                 # успешного завершения обработчика.
                                 if is_new_context:
@@ -209,21 +295,13 @@ def wrap_bot_handler_registration(bot) -> None:
                                     else:
                                         flush_deferred_actions()
                                 if is_new_context and not request_rejected_var.get():
-                                    preview = _get_update_preview(update)
-                                    input_text = (
-                                        _get_update_value(update, "text")
-                                        or _get_update_value(update, "caption")
-                                    )
-                                    input_len = (
-                                        len(input_text)
-                                        if isinstance(input_text, str)
-                                        else 0
-                                    )
                                     logging.getLogger("telegram.in").info(
-                                        "update.received | type=%s %s input_len=%s",
-                                        type(update).__name__,
-                                        preview[:240],
-                                        input_len,
+                                        "handler.completed | handler=%s",
+                                        getattr(
+                                            callback,
+                                            "__qualname__",
+                                            callback.__class__.__name__,
+                                        ),
                                     )
                                 return result
                             except Exception:

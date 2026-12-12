@@ -84,6 +84,10 @@ def test_silent_chat_gates_precede_feature_handlers_and_allow_admin_callbacks(
 ):
     """Register silent gates first and exempt only admin/moderation callbacks."""
     monkeypatch.setattr(config, "SILENT_CHAT_IDS", frozenset({-100123}))
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({123}))
+    monkeypatch.setattr(
+        handler_registration, "get_maintenance_state", lambda: {"enabled": False}
+    )
     monkeypatch.setattr(handler_registration, "register_admin_handlers", lambda *a, **k: None)
     monkeypatch.setattr(
         handler_registration,
@@ -116,13 +120,27 @@ def test_silent_chat_gates_precede_feature_handlers_and_allow_admin_callbacks(
 
     message_kwargs, message_gate = bot.message_handlers[0]
     callback_kwargs, callback_gate = bot.callback_handlers[0]
+
+    def message(text, user_id):
+        return SimpleNamespace(
+            chat=SimpleNamespace(id=-100123),
+            from_user=SimpleNamespace(id=user_id),
+            text=text,
+        )
+
+    assert message_kwargs["func"](message("обычный текст", 456))
+    assert message_kwargs["func"](message("/diagnostics", 456))
+    assert message_kwargs["func"](message("обычный текст", 123))
+    assert not message_kwargs["func"](message("/diagnostics", 123))
+    assert not message_kwargs["func"](message("/moderation", 123))
+    assert not message_kwargs["func"](message("/user_123", 123))
     assert message_kwargs["func"](
         SimpleNamespace(chat=SimpleNamespace(id=-100123))
     )
     assert not message_kwargs["func"](
         SimpleNamespace(chat=SimpleNamespace(id=456))
     )
-    assert message_gate(SimpleNamespace(chat=SimpleNamespace(id=-100123))) is None
+    assert message_gate(message("/diagnostics", 123)) is None
 
     def call(data):
         return SimpleNamespace(
@@ -141,3 +159,29 @@ def test_silent_chat_gates_precede_feature_handlers_and_allow_admin_callbacks(
     )
     callback_gate(call("ordinary:callback"))
     assert bot.callback_answers[-1][1] == "Действие недоступно в этом чате."
+
+
+
+def test_silent_admin_command_allowlist_uses_command_registry_and_admin_ids(monkeypatch):
+    """Разрешать только реальные админ-команды и быстрые команды из каталога."""
+    from handlers import is_allowed_silent_admin_command
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({123}))
+    chat = SimpleNamespace(id=-100123)
+
+    def message(text, user_id=123):
+        return SimpleNamespace(
+            chat=chat,
+            from_user=SimpleNamespace(id=user_id),
+            text=text,
+        )
+
+    assert is_allowed_silent_admin_command(message("/diagnostics"))
+    assert is_allowed_silent_admin_command(message("/moderation"))
+    assert is_allowed_silent_admin_command(message("/users"))
+    assert is_allowed_silent_admin_command(message("/user_123"))
+    assert is_allowed_silent_admin_command(message("/unblock_456"))
+    assert not is_allowed_silent_admin_command(message("/maintenance"))
+    assert not is_allowed_silent_admin_command(message("/start"))
+    assert not is_allowed_silent_admin_command(message("обычный текст"))
+    assert not is_allowed_silent_admin_command(message("/diagnostics", user_id=456))

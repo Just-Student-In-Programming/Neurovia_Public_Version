@@ -22,7 +22,7 @@ def test_configure_bot_commands_registers_public_and_admin_commands_only_in_scop
         scope = call.kwargs["scope"]
         assert isinstance(scope, bot_module.types.BotCommandScopeChatMember)
         assert scope.chat_id == -5469507329 and scope.user_id == admin_id
-        assert [item.command for item in call.args[0]] == ["console", "help", "diagnostics", "moderation", "user", "blacklist", "block", "unblock", "unmute"]
+        assert [item.command for item in call.args[0]] == ["console", "help", "diagnostics", "moderation", "users", "user", "blacklist", "block", "unblock", "unmute"]
 
 def test_configure_bot_commands_removes_legacy_reply_keyboard_from_admin_group(monkeypatch):
     bot = MagicMock()

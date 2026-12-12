@@ -9,7 +9,13 @@ from telebot import types
 os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-api-key")
 
-from core.request_context import flush_deferred_actions, request_context
+from core.request_context import (
+    flush_deferred_actions,
+    request_context,
+    set_update_admission_handler,
+    set_update_pre_admission_handler,
+    wrap_bot_handler_registration,
+)
 from security.moderation_coordinator import ModerationCoordinator, _remaining_mute_time
 from security.request_guard import RequestGuard
 from storage.moderation_repository import ModerationRepository
@@ -781,6 +787,7 @@ def test_new_user_notification_is_sent_once_with_existing_admin_callbacks(tmp_pa
     assert chat_id == config.ADMIN_CHAT_ID
     assert "Новый пользователь Neurovia" in text
     assert "first_user" in text
+    assert "Источник: Личные сообщения" in text
     buttons = [
         button.callback_data
         for row in kwargs["reply_markup"].keyboard
@@ -807,3 +814,69 @@ def test_admin_first_seen_does_not_send_new_user_notification(tmp_path, monkeypa
         RequestGuard(min_interval_seconds=0),
     ) is True
     assert bot.messages == []
+
+
+
+def test_command_addressed_to_other_bot_never_reaches_moderation_or_rate_guard(
+    tmp_path, monkeypatch
+):
+    import core.request_context as request_context_module
+
+    monkeypatch.setattr(
+        request_context_module,
+        "get_bot_identity",
+        lambda: SimpleNamespace(username="NEUROVIA_bot"),
+    )
+
+    class HandlerBot(FakeBot):
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+    bot = HandlerBot()
+    coordinator = ModerationCoordinator(bot, repository)
+    guard = RequestGuard(min_interval_seconds=0)
+    wrap_bot_handler_registration(bot)
+    set_update_pre_admission_handler(None)
+    set_update_admission_handler(
+        lambda update: coordinator.admit_update(update, guard)
+    )
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            raise AssertionError("foreign-bot command must not reach handlers")
+
+        assert bot.registered_callback(
+            make_message(text="/start@OtherBot", content_type="text")
+        ) is None
+    finally:
+        set_update_admission_handler(None)
+        set_update_pre_admission_handler(None)
+
+    assert not guard._users
+    with repository.store._connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM moderation_attempts"
+        ).fetchone()[0] == 0
+    assert bot.messages == []
+
+
+def test_first_callback_interaction_is_counted_and_notified_with_chat_source(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -1009876543210)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+    bot = FakeBot()
+    coordinator = ModerationCoordinator(bot, repository)
+    guard = RequestGuard(min_interval_seconds=0, total_requests_per_minute=100)
+
+    callback = make_callback(user_id=765432, chat_id=987, callback_id="first-callback")
+    assert coordinator.admit_update(callback, guard) is True
+
+    assert len(bot.messages) == 1
+    assert "Источник: Личные сообщения" in bot.messages[0][1]
+    assert repository.get_user_summary(765432)["total_messages_30d"] == 1

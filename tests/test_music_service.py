@@ -1205,3 +1205,69 @@ def test_shazam_recognition_falls_back_when_concurrency_limit_is_full(monkeypatc
         service._shazam_semaphore.release()
         service.shutdown()
 
+
+
+
+def test_candidate_title_match_ignores_short_stopwords():
+    candidate = {"artist": "Время и Стекло", "title": "На стиле"}
+    unrelated = {"artist": "RID - SO2", "title": "На Плаге"}
+
+    assert not MusicService._candidate_title_matches(unrelated, candidate)
+    assert MusicService._candidate_title_overlap(unrelated, candidate) == 0.0
+
+
+def test_candidate_title_match_accepts_full_artist_and_title_in_video_title():
+    candidate = {"artist": "Время и Стекло", "title": "На стиле"}
+    track = {
+        "artist": "YouTube",
+        "title": "Время и Стекло - На Стиле (Official Video)",
+    }
+
+    assert MusicService._candidate_title_matches(track, candidate)
+    assert MusicService._candidate_artist_in_title(
+        candidate["artist"],
+        track["title"],
+    )
+
+
+def test_search_candidates_rejects_wrong_artist_with_shared_stopword_title():
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "RID - SO2",
+            "title": "На Плаге",
+            "url": "https://youtube.com/wrong-artist",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Время и Стекло", "title": "На стиле"}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result is None
+
+
+def test_search_candidates_accepts_artist_named_in_full_video_title():
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "YouTube",
+            "title": "Время и Стекло - На Стиле (Official Video)",
+            "url": "https://youtube.com/right-artist",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Время и Стекло", "title": "На стиле"}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result
+    assert result[0]["url"] == "https://youtube.com/right-artist"

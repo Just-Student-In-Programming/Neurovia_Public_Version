@@ -49,6 +49,14 @@ def register_message_handlers(
         # pending input mode. Their dedicated handlers run earlier; this is
         # the safe fallback for unknown commands or unhandled menu labels.
         if user_text.startswith("/") or user_text in SYSTEM_REPLY_BUTTONS:
+            # A menu/system action must close a pending music-clue window before
+            # its dedicated handler takes over this message.
+            if handle_music_refinement is not None:
+                handle_music_refinement(
+                    chat_id,
+                    user_text,
+                    actor_id=actor_id,
+                )
             music_pending.pop(scope_key, None)
             return
 

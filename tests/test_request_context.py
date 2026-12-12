@@ -16,6 +16,7 @@ from core.request_context import (
     user_id_var,
     wrap_bot_handler_registration,
     set_update_admission_handler,
+    set_update_pre_admission_handler,
     mark_request_rejected,
 )
 
@@ -122,7 +123,7 @@ def test_stacked_handler_decorators_run_admission_only_once():
     assert handled == [True]
 
 
-def test_rejected_request_does_not_write_per_message_ingress_log(caplog):
+def test_rejected_request_is_logged_as_received_but_not_dispatched(caplog):
     class FakeBot:
         def message_handler(self, **kwargs):
             def decorator(callback):
@@ -143,7 +144,40 @@ def test_rejected_request_does_not_write_per_message_ingress_log(caplog):
     finally:
         set_update_admission_handler(None)
 
-    assert not any(record.name == "telegram.in" for record in caplog.records)
+    messages = [record.getMessage() for record in caplog.records if record.name == "telegram.in"]
+    assert any("update.received" in message for message in messages)
+    assert any("handler.started" in message for message in messages)
+    assert not any("update.dispatched" in message for message in messages)
+    assert not any("handler.completed" in message for message in messages)
+
+
+def test_accepted_request_logs_dispatch_after_handler_returns(caplog):
+    class FakeBot:
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    bot = FakeBot()
+    wrap_bot_handler_registration(bot)
+
+    @bot.message_handler()
+    def handle(_message):
+        return None
+
+    with caplog.at_level(logging.INFO, logger="telegram.in"):
+        bot.registered_callback(make_message())
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "telegram.in"
+    ]
+    started_index = next(i for i, message in enumerate(messages) if "handler.started" in message)
+    dispatched_index = next(i for i, message in enumerate(messages) if "update.dispatched" in message)
+    completed_index = next(i for i, message in enumerate(messages) if "handler.completed" in message)
+    assert started_index < dispatched_index < completed_index
 
 
 def test_context_is_copied_to_background_thread():
@@ -319,3 +353,109 @@ def test_deferred_actions_are_discarded_after_handler_marks_request_rejected():
         set_update_admission_handler(None)
 
     assert delivered == []
+
+
+
+def test_command_for_another_bot_is_rejected_before_admission(monkeypatch):
+    import core.request_context as request_context_module
+
+    monkeypatch.setattr(
+        request_context_module,
+        "get_bot_identity",
+        lambda: SimpleNamespace(username="NEUROVIA_bot"),
+    )
+
+    class FakeBot:
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    bot = FakeBot()
+    wrap_bot_handler_registration(bot)
+    admission_calls = []
+    handled = []
+    set_update_admission_handler(
+        lambda update: admission_calls.append(update) or True
+    )
+    set_update_pre_admission_handler(None)
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            handled.append(True)
+
+        assert bot.registered_callback(make_message("/start@OtherBot")) is None
+        assert admission_calls == []
+        assert handled == []
+    finally:
+        set_update_admission_handler(None)
+        set_update_pre_admission_handler(None)
+
+
+def test_command_for_current_bot_passes_case_insensitive_username_check(monkeypatch):
+    import core.request_context as request_context_module
+
+    monkeypatch.setattr(
+        request_context_module,
+        "get_bot_identity",
+        lambda: SimpleNamespace(username="NEUROVIA_bot"),
+    )
+
+    class FakeBot:
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    bot = FakeBot()
+    wrap_bot_handler_registration(bot)
+    admission_calls = []
+    handled = []
+    set_update_admission_handler(
+        lambda update: admission_calls.append(update) or True
+    )
+    set_update_pre_admission_handler(None)
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            handled.append(True)
+
+        bot.registered_callback(make_message("/start@neurovia_BOT"))
+    finally:
+        set_update_admission_handler(None)
+        set_update_pre_admission_handler(None)
+
+    assert len(admission_calls) == 1
+    assert handled == [True]
+
+
+def test_pre_admission_filter_runs_before_subscription_and_moderation():
+    class FakeBot:
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    bot = FakeBot()
+    wrap_bot_handler_registration(bot)
+    order = []
+    set_update_pre_admission_handler(
+        lambda _update: order.append("pre_admission") or False
+    )
+    set_update_admission_handler(
+        lambda _update: order.append("admission") or True
+    )
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            order.append("handler")
+
+        assert bot.registered_callback(make_message("обычный текст")) is None
+    finally:
+        set_update_pre_admission_handler(None)
+        set_update_admission_handler(None)
+
+    assert order == ["pre_admission"]

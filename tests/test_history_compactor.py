@@ -164,7 +164,6 @@ def test_private_compaction_uses_owner_scope(monkeypatch):
 
 def test_compaction_waits_until_archive_threshold():
     history = FakeHistory(pending=make_pending(11))
-    calls = []
     compactor = HistoryCompactor(object(), history)
     compactor.client = object()
 

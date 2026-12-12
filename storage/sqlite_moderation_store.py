@@ -54,6 +54,7 @@ class SQLiteModerationStore:
                     first_name TEXT,
                     last_name TEXT,
                     last_activity_at TEXT,
+                    first_seen_at TEXT,
                     is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1)),
                     blocked_at TEXT,
                     blocked_by INTEGER,
@@ -64,9 +65,39 @@ class SQLiteModerationStore:
                 """
             )
             user_columns = {row["name"] for row in connection.execute("PRAGMA table_info(moderation_users)")}
-            for column in ("first_name", "last_name", "last_activity_at"):
+            for column in ("first_name", "last_name", "last_activity_at", "first_seen_at"):
                 if column not in user_columns:
                     connection.execute(f"ALTER TABLE moderation_users ADD COLUMN {column} TEXT")
+            connection.execute(
+                "UPDATE moderation_users SET first_seen_at = COALESCE(first_seen_at, last_activity_at, ?)",
+                (self._stamp(),),
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS moderation_user_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    event_key TEXT,
+                    occurred_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_moderation_user_events_user_time "
+                "ON moderation_user_events(user_id, occurred_at DESC)"
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_moderation_user_events_key "
+                "ON moderation_user_events(user_id, event_key) WHERE event_key IS NOT NULL"
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO moderation_user_events(user_id, event_key, occurred_at)
+                SELECT user_id, 'migration:' || user_id, last_activity_at
+                FROM moderation_users
+                WHERE last_activity_at IS NOT NULL
+                """
+            )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_moderation_users_last_activity
@@ -236,10 +267,10 @@ class SQLiteModerationStore:
             connection.execute(
                 """
                 INSERT OR IGNORE INTO moderation_users
-                    (user_id, username, first_name, last_name, escalation_reset_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (user_id, username, first_name, last_name, first_seen_at, escalation_reset_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (user_id, safe_username, safe_first_name, safe_last_name, cls._stamp(now)),
+                (user_id, safe_username, safe_first_name, safe_last_name, cls._stamp(now), cls._stamp(now)),
             )
             row = connection.execute(
                 "SELECT * FROM moderation_users WHERE user_id = ?",
@@ -285,6 +316,44 @@ class SQLiteModerationStore:
                 last_name=last_name, update_profile=True,
             )
             return exists is None
+
+    def record_user_event(
+        self, user_id: int, *, event_key: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Сохраняет одно уникальное обращение пользователя для месячной статистики."""
+        self._validate_user_id(user_id)
+        stamp = self._stamp(now)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_user(connection, user_id, None, now)
+            if event_key is None:
+                cursor = connection.execute(
+                    "INSERT INTO moderation_user_events(user_id, occurred_at) VALUES (?, ?)",
+                    (user_id, stamp),
+                )
+            else:
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO moderation_user_events(user_id, event_key, occurred_at) "
+                    "VALUES (?, ?, ?)",
+                    (user_id, str(event_key)[:160], stamp),
+                )
+            if cursor.rowcount > 0:
+                connection.execute(
+                    "UPDATE moderation_users SET last_activity_at = ? WHERE user_id = ?",
+                    (stamp, user_id),
+                )
+            return cursor.rowcount > 0
+
+    def is_user_blocked(self, user_id: int) -> bool:
+        """Проверяет постоянную блокировку без регистрации активности пользователя."""
+        self._validate_user_id(user_id)
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT is_blocked FROM moderation_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return bool(row["is_blocked"]) if row is not None else False
 
     def check_access(
         self,
@@ -370,6 +439,17 @@ class SQLiteModerationStore:
                 connection.execute(
                     "INSERT INTO moderation_attempts (user_id, attempted_at) VALUES (?, ?)",
                     (user_id, stamp),
+                )
+            if attempt_key is None:
+                connection.execute(
+                    "INSERT INTO moderation_user_events(user_id, occurred_at) VALUES (?, ?)",
+                    (user_id, stamp),
+                )
+            else:
+                connection.execute(
+                    "INSERT OR IGNORE INTO moderation_user_events(user_id, event_key, occurred_at) "
+                    "VALUES (?, ?, ?)",
+                    (user_id, str(attempt_key)[:160], stamp),
                 )
             connection.execute(
                 "UPDATE moderation_users SET last_activity_at = ? WHERE user_id = ?",
@@ -873,6 +953,63 @@ class SQLiteModerationStore:
                 (cutoff,),
             ).fetchone()[0])
 
+    def list_monthly_users(
+        self, limit: int = 10, offset: int = 0, days: int = 30,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Возвращает активных за период пользователей с числом обращений."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("offset must be non-negative")
+        if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+            raise ValueError("days must be positive")
+        cutoff = (self._now(now) - timedelta(days=days)).isoformat(timespec="microseconds")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT u.user_id, u.username, u.first_name, u.last_name,
+                       u.first_seen_at, u.last_activity_at AS last_seen_at,
+                       u.is_blocked, u.mute_until, COUNT(e.id) AS total_messages
+                FROM moderation_users u
+                LEFT JOIN moderation_user_events e
+                    ON e.user_id = u.user_id AND e.occurred_at >= ?
+                WHERE u.last_activity_at >= ?
+                GROUP BY u.user_id
+                ORDER BY last_seen_at DESC, u.user_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (cutoff, cutoff, limit, offset),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def count_monthly_users(self, days: int = 30, now: datetime | None = None) -> int:
+        """Считает пользователей с обращениями за заданное число дней."""
+        if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+            raise ValueError("days must be positive")
+        cutoff = (self._now(now) - timedelta(days=days)).isoformat(timespec="microseconds")
+        with self._connection() as connection:
+            return int(connection.execute(
+                "SELECT COUNT(*) FROM moderation_users WHERE last_activity_at >= ?",
+                (cutoff,),
+            ).fetchone()[0])
+
+    def find_user_id_by_username(self, username: str) -> int | None:
+        """Находит самый недавно активный профиль по username без учёта регистра."""
+        if not isinstance(username, str) or not username.strip():
+            return None
+        normalized = username.strip().lstrip("@").casefold()
+        if not normalized:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT user_id FROM moderation_users WHERE username IS NOT NULL "
+                "AND LOWER(username) = LOWER(?) "
+                "ORDER BY last_activity_at DESC, user_id DESC LIMIT 1",
+                (normalized,),
+            ).fetchone()
+            return int(row["user_id"]) if row else None
+
     def list_blocked_users(self, *, limit: int = 10, offset: int = 0) -> list[dict[str, Any]]:
         """Возвращает постоянно заблокированных пользователей, начиная с недавно заблокированных."""
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
@@ -916,6 +1053,9 @@ class SQLiteModerationStore:
                     "username": None,
                     "first_name": None,
                     "last_name": None,
+                    "first_seen_at": None,
+                    "last_seen_at": None,
+                    "total_messages_30d": 0,
                     "activity_24h": {},
                     "rejection_categories_24h": {},
                     "is_blocked": False,
@@ -928,6 +1068,11 @@ class SQLiteModerationStore:
                     "admin_actions_24h": [],
                 }
             since = max(user["escalation_reset_at"] or cutoff, cutoff)
+            month_cutoff = (current - timedelta(days=30)).isoformat(timespec="microseconds")
+            monthly_count = connection.execute(
+                "SELECT COUNT(*) FROM moderation_user_events WHERE user_id = ? AND occurred_at >= ?",
+                (user_id, month_cutoff),
+            ).fetchone()[0]
             mute_count = connection.execute(
                 "SELECT COUNT(*) FROM moderation_mutes WHERE user_id = ? AND muted_at >= ? AND mute_seconds = 300",
                 (user_id, since),
@@ -981,6 +1126,9 @@ class SQLiteModerationStore:
                 "username": user["username"],
                 "first_name": user["first_name"],
                 "last_name": user["last_name"],
+                "first_seen_at": user["first_seen_at"],
+                "last_seen_at": user["last_activity_at"],
+                "total_messages_30d": int(monthly_count),
                 "activity_24h": activity_24h,
                 "rejection_categories_24h": rejection_categories,
                 "admin_actions_24h": admin_actions,

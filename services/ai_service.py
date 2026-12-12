@@ -47,6 +47,8 @@ class AIService:
     }
 
     VALID_ROLES = set(ROLE_PROMPTS) | {"music_downloader"}
+    _HORIZONTAL_RULE_RE = re.compile(r"(?m)^[ \t]*[-_=*—–]{3,}[ \t]*$")
+
 
     def __init__(
         self,
@@ -170,12 +172,166 @@ class AIService:
         return selected
 
     @staticmethod
-    def _postprocess_response(text: str, role: str) -> str:
-        """Подготавливает ответ модели к отправке в Telegram."""
-        if role == "math_tutor":
-            return format_math_response(text)
+    def _split_markdown_table_row(line: str) -> list[str] | None:
+        """Split a Markdown table row without treating escaped pipes as separators."""
+        value = line.strip()
+        if "|" not in value:
+            return None
+        if value.startswith("|"):
+            value = value[1:]
+        if value.endswith("|") and not value.endswith(r"\|"):
+            value = value[:-1]
+        cells = re.split(r"(?<!\\)\|", value)
+        return [cell.strip().replace(r"\|", "|") for cell in cells]
 
-        return text
+    @classmethod
+    def _convert_markdown_tables(cls, text: str) -> str:
+        """Convert Markdown tables to readable bullets, leaving fenced code untouched."""
+        lines = text.splitlines(keepends=True)
+        output = []
+        index = 0
+        fence_char = None
+        fence_length = 0
+
+        while index < len(lines):
+            line = lines[index]
+            content = line.rstrip("\r\n")
+            fence_match = re.match(r"^[ ]{0,3}(\x60{3,}|~{3,})", content)
+
+            if fence_char is not None:
+                output.append(line)
+                if fence_match:
+                    marker = fence_match.group(1)
+                    trailing = content[len(fence_match.group(0)):].strip()
+                    if (
+                        marker[0] == fence_char
+                        and len(marker) >= fence_length
+                        and not trailing
+                    ):
+                        fence_char = None
+                        fence_length = 0
+                index += 1
+                continue
+
+            if fence_match:
+                marker = fence_match.group(1)
+                fence_char = marker[0]
+                fence_length = len(marker)
+                output.append(line)
+                index += 1
+                continue
+
+            header = cls._split_markdown_table_row(content)
+            separator = (
+                cls._split_markdown_table_row(lines[index + 1].rstrip("\r\n"))
+                if header is not None and index + 1 < len(lines)
+                else None
+            )
+            is_separator = bool(
+                header
+                and separator
+                and len(header) == len(separator)
+                and all(
+                    re.fullmatch(r":?-{3,}:?", cell.replace(" ", ""))
+                    for cell in separator
+                )
+            )
+            if not is_separator:
+                output.append(line)
+                index += 1
+                continue
+
+            index += 2
+            while index < len(lines):
+                row_line = lines[index]
+                row_content = row_line.rstrip("\r\n")
+                if not row_content.strip():
+                    break
+                row = cls._split_markdown_table_row(row_content)
+                if row is None:
+                    break
+                row = (row + [""] * len(header))[:len(header)]
+                first = row[0].strip()
+                if first:
+                    details = [
+                        f"{column}: {value}"
+                        for column, value in zip(header[1:], row[1:])
+                        if column.strip() and value.strip()
+                    ]
+                    bullet = f"• **{first}**"
+                    if details:
+                        bullet += " — " + "; ".join(details)
+                    newline = "\n" if row_line.endswith(("\n", "\r")) else ""
+                    output.append(bullet + newline)
+                index += 1
+
+            if index < len(lines) and not lines[index].strip():
+                output.append(lines[index])
+                index += 1
+
+        return "".join(output)
+
+    @classmethod
+    def _postprocess_response(cls, text: str, role: str) -> str:
+        """Normalize model formatting before Telegram rendering."""
+        text = cls._convert_markdown_tables(text)
+        lines = text.splitlines(keepends=True)
+        cleaned_lines = []
+        fence_char = None
+        fence_length = 0
+
+        for line in lines:
+            line_content = line.rstrip("\r\n")
+            fence_match = re.match(r"^[ ]{0,3}(\x60{3,}|~{3,})", line_content)
+
+            if fence_char is not None:
+                cleaned_lines.append(line)
+                if fence_match:
+                    marker = fence_match.group(1)
+                    trailing = line_content[len(fence_match.group(0)):].strip()
+                    if (
+                        marker[0] == fence_char
+                        and len(marker) >= fence_length
+                        and not trailing
+                    ):
+                        fence_char = None
+                        fence_length = 0
+                continue
+
+            if fence_match:
+                marker = fence_match.group(1)
+                fence_char = marker[0]
+                fence_length = len(marker)
+                cleaned_lines.append(line)
+                continue
+
+            if cls._HORIZONTAL_RULE_RE.fullmatch(line_content):
+                cleaned_lines.append(line[len(line_content):])
+                continue
+
+            cleaned_lines.append(line)
+
+        normalized_text = re.sub(
+            r"(?:\r?\n){3,}",
+            "\n\n",
+            "".join(cleaned_lines),
+        )
+        had_trailing_newline = normalized_text.endswith(("\n", "\r"))
+        cleaned = normalized_text.strip()
+        if had_trailing_newline:
+            cleaned += "\n"
+        if role == "math_tutor":
+            return format_math_response(cleaned)
+        return cleaned
+
+    @classmethod
+    def _normalize_history_message(cls, message: dict) -> dict:
+        """Normalize assistant history before it is included in the model context."""
+        normalized = dict(message)
+        content = normalized.get("content")
+        if normalized.get("role") == "assistant" and isinstance(content, str):
+            normalized["content"] = cls._postprocess_response(content, role="history")
+        return normalized
 
     def generate(
         self,
@@ -368,7 +524,7 @@ class AIService:
             routing_messages = [] if is_group_chat else previous_messages
 
         previous_context = "\n".join(
-            f"{item['role']}: {item['content']}"
+            f"{item['role']}: {self._normalize_history_message(item)['content']}"
             for item in routing_messages[-6:]
         )
         last_song = self.get_last_song(chat_id, actor_id)
@@ -445,8 +601,9 @@ class AIService:
         # latest five exchanges are sent to Groq; older messages remain available
         # for a future summary/memory layer instead of inflating every request.
         for item in self._select_history_context(chat_history):
-            message_content = item["content"]
-            author_name = item.get("author_name")
+            normalized_item = self._normalize_history_message(item)
+            message_content = normalized_item["content"]
+            author_name = normalized_item.get("author_name")
             if item.get("role") == "user" and isinstance(author_name, str) and author_name:
                 message_content = f"[{author_name}]: {message_content}"
 

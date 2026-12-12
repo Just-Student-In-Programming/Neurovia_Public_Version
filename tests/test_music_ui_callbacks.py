@@ -267,8 +267,6 @@ def test_cancel_command_clears_users_pending_top10_prompt():
     )
 
 
-
-
 def test_music_menu_has_exactly_three_requested_actions(monkeypatch):
     monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
     bot, _pending, show_menu, _handle_callback, _ = make_environment()
@@ -303,7 +301,6 @@ def test_lyrics_pages_include_page_counter():
     assert music_handlers.format_lyrics_page(pages, 0).startswith(
         f"📖 Текст · Страница 1/{len(pages)}"
     )
-
 
 
 def test_lrclib_text_is_paginated_and_navigation_edits_the_same_message(monkeypatch, caplog):
@@ -674,3 +671,329 @@ def test_music_screen_state_is_safe_under_concurrent_show_and_delete():
 
     cancel_search(chat_id, actor_id=user_id)
 
+
+def test_ambiguous_lyrics_candidates_are_selectable_and_open_the_selected_text(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _ = make_environment()
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "lyrics", "open-lyrics-ambiguous"
+    ))
+
+    first_record = {
+        "id": 401,
+        "trackName": "mimimamamu",
+        "artistName": "Artist A",
+        "plainLyrics": "Lyrics for Artist A.",
+    }
+    second_record = {
+        "id": 402,
+        "trackName": "mimimamamu",
+        "artistName": "Artist B",
+        "plainLyrics": "Lyrics for Artist B.",
+    }
+    bot.lyrics_service.find_lyrics_record.return_value = None
+    bot.lyrics_service.find_lyrics_candidates.return_value = [
+        ("Artist A", "mimimamamu", "LRCLIB", first_record),
+        ("Artist B", "mimimamamu", "LRCLIB", second_record),
+    ]
+    bot.lyrics_service._plain_lyrics.side_effect = lambda record: record["plainLyrics"]
+
+    receiver = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receiver(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="mimimamamu",
+    ))
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if any("Выбери нужного исполнителя" in item[1] for item in bot.sent):
+            break
+        time.sleep(0.01)
+
+    choice_message = next(
+        item for item in reversed(bot.sent)
+        if "Выбери нужного исполнителя" in item[1]
+    )
+    buttons = choice_message[2]["reply_markup"].keyboard
+    assert [button.text for row in buttons for button in row] == [
+        "Artist A — mimimamamu",
+        "Artist B — mimimamamu",
+    ]
+    callback_data = buttons[0][0].callback_data
+    handle_callback(make_callback(
+        chat_id,
+        user_id,
+        choice_message[3].message_id,
+        callback_data.removeprefix("music_"),
+        "choose-artist-a",
+    ))
+
+    assert len(bot.edited) == 1
+    assert bot.edited[0][0:2] == (chat_id, choice_message[3].message_id)
+    assert "Artist A — mimimamamu" in bot.edited[0][2]
+    assert "Lyrics for Artist A." in bot.edited[0][2]
+    assert pending.get((chat_id, user_id)) is None
+
+    # The same candidate callback cannot display the text twice.
+    handle_callback(make_callback(
+        chat_id,
+        user_id,
+        choice_message[3].message_id,
+        callback_data.removeprefix("music_"),
+        "choose-artist-a-again",
+    ))
+    assert len(bot.edited) == 1
+
+
+
+def test_lyrics_refinement_stays_in_lyrics_lookup_and_never_searches_audio(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    bot = FakeBot()
+    pending = ModeManager()
+    lyrics_service = MagicMock()
+    music_service = MagicMock()
+    first_record = {
+        "id": 901,
+        "trackName": "Первая песня",
+        "artistName": "Первый исполнитель",
+        "plainLyrics": "Первый текст песни.",
+        "_query_terms": {"lyric_fragment": None},
+    }
+    refined_record = {
+        "id": 902,
+        "trackName": "Другая песня",
+        "artistName": "Другой исполнитель",
+        "plainLyrics": "Найденный после уточнения текст.",
+        "_query_terms": {"lyric_fragment": None},
+    }
+    lyrics_service.find_lyrics_record.side_effect = [first_record, refined_record]
+    lyrics_service._plain_lyrics.side_effect = lambda record: record["plainLyrics"]
+    _execute, handle_refinement, _cancel = music_handlers.register_music_handlers(
+        bot,
+        ai_service=MagicMock(),
+        music_service=music_service,
+        lyrics_service=lyrics_service,
+        music_pending=pending,
+    )
+    show_menu = next(
+        function
+        for options, function in bot.message_handlers
+        if options.get("func") is not None
+        and options["func"](SimpleNamespace(
+            text="🎧 Найти и скачать песню",
+            chat=SimpleNamespace(id=-100123),
+            from_user=SimpleNamespace(id=111),
+        ))
+    )
+    handle_callback = next(
+        function
+        for options, function in bot.callback_handlers
+        if options.get("func") is not None
+        and options["func"](SimpleNamespace(data="music_continue"))
+    )
+    chat_id, user_id = -100123, 111
+    show_menu(make_message(chat_id, user_id))
+    menu_message = bot.sent[-1][3]
+    handle_callback(make_callback(
+        chat_id, user_id, menu_message.message_id, "lyrics", "lyrics-mode"
+    ))
+
+    receive_text = next(
+        function for _options, function in bot.message_handlers
+        if function.__name__ == "receive_user_lyrics"
+    )
+    receive_text(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Первая песня",
+    ))
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if any("Первый текст песни." in item[1] for item in bot.sent):
+            break
+        time.sleep(0.01)
+    assert any("Первый текст песни." in item[1] for item in bot.sent)
+
+    assert handle_refinement(chat_id, "не та песня", actor_id=user_id) is True
+    assert handle_refinement(
+        chat_id,
+        "Это совершенно другая строчка из нужной песни",
+        actor_id=user_id,
+    ) is True
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if lyrics_service.find_lyrics_record.call_count >= 2 and any(
+            "Найденный после уточнения текст." in item[1] for item in bot.sent
+        ):
+            break
+        time.sleep(0.01)
+
+    assert lyrics_service.find_lyrics_record.call_count == 2
+    assert lyrics_service.find_lyrics_record.call_args.args[0] == (
+        "Это совершенно другая строчка из нужной песни"
+    )
+    assert any("Найденный после уточнения текст." in item[1] for item in bot.sent)
+    music_service.search.assert_not_called()
+    music_service.search_tracks.assert_not_called()
+
+
+def test_rejected_track_identity_ignores_punctuation_and_case():
+    """Normalize track identity consistently across provider results."""
+    from handlers.music_handlers import _normalise_track_identity
+
+    assert _normalise_track_identity("Artist A", "Mimi-MamaMu") == (
+        "artist a",
+        "mimi mamamu",
+    )
+    assert _normalise_track_identity("ARTIST A", "Mimi-MamaMu") == (
+        "artist a",
+        "mimi mamamu",
+    )
+
+
+def test_completed_lyrics_session_ignores_ordinary_text_until_explicit_rejection(monkeypatch):
+    """A delivered lyrics result is passive until the user rejects it explicitly."""
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, register_music = make_environment()
+    page_entry = _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    handle_refinement = register_music[1]
+
+    assert handle_refinement(
+        chat_id, "Привет, как дела?", actor_id=user_id
+    ) is False
+    assert handle_refinement(
+        chat_id, "нет", actor_id=user_id
+    ) is False
+    assert handle_refinement(
+        chat_id, "не та песня", actor_id=user_id
+    ) is True
+    assert any(
+        "Окно уточнения действует 3 минуты" in item[1]
+        for item in bot.sent
+    )
+    buttons = page_entry[2]["reply_markup"].keyboard
+    assert any(
+        button.text == "Не та песня?"
+        for row in buttons
+        for button in row
+    )
+
+
+def test_awaiting_clue_expires_after_three_minutes(monkeypatch):
+    """An expired correction window no longer captures a later ordinary clue."""
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, register_music = make_environment()
+    _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    handle_refinement = register_music[1]
+
+    assert handle_refinement(
+        chat_id, "не та песня", actor_id=user_id
+    ) is True
+    expired_at = time.monotonic() + music_handlers.AWAITING_CLUE_TTL_SECONDS + 1
+    monkeypatch.setattr(music_handlers.time, "monotonic", lambda: expired_at)
+
+    assert handle_refinement(
+        chat_id, "Пошлая Молли", actor_id=user_id
+    ) is False
+
+
+def test_explicit_non_music_request_closes_awaiting_clue_window(monkeypatch):
+    """An explicit non-music request closes the pending correction window."""
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, register_music = make_environment()
+    _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    handle_refinement = register_music[1]
+
+    assert handle_refinement(
+        chat_id, "не та песня", actor_id=user_id
+    ) is True
+    assert handle_refinement(
+        chat_id, "расскажи анекдот", actor_id=user_id
+    ) is False
+    assert handle_refinement(
+        chat_id, "Пошлая Молли", actor_id=user_id
+    ) is False
+
+
+def test_lyrics_reject_button_opens_bounded_refinement_window(monkeypatch):
+    """The inline rejection control opens the same guarded clue window as text feedback."""
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, _register_music = make_environment()
+    page_entry = _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    reject_button = next(
+        button
+        for row in page_entry[2]["reply_markup"].keyboard
+        for button in row
+        if button.text == "Не та песня?"
+    )
+
+    handle_callback(make_callback(
+        chat_id,
+        user_id,
+        page_entry[3].message_id,
+        reject_button.callback_data.removeprefix("music_"),
+        "reject-lyrics-button",
+    ))
+
+    assert any(
+        "Окно уточнения действует 3 минуты" in item[1]
+        for item in bot.sent
+    )
+    assert bot.edited_markup[-1] == (
+        chat_id, page_entry[3].message_id, None
+    )
+
+
+def test_system_reply_button_closes_awaiting_clue_window(monkeypatch):
+    """Reply-keyboard actions clear pending music refinement before routing elsewhere."""
+    from handlers.message_handlers import register_message_handlers
+
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    chat_id, user_id = -100123, 111
+    bot, pending, show_menu, handle_callback, register_music = make_environment()
+    _deliver_test_lyrics(
+        bot, pending, show_menu, handle_callback, chat_id, user_id
+    )
+    handle_refinement = register_music[1]
+    assert handle_refinement(
+        chat_id, "не та песня", actor_id=user_id
+    ) is True
+
+    register_message_handlers(
+        bot,
+        ai_service=MagicMock(),
+        music_pending=pending,
+        execute_music_search=MagicMock(),
+        handle_music_refinement=handle_refinement,
+    )
+    text_handler = bot.message_handlers[-1][1]
+    text_handler(SimpleNamespace(
+        chat=SimpleNamespace(id=chat_id),
+        from_user=SimpleNamespace(id=user_id),
+        text="Расскажи шутку",
+    ))
+
+    assert handle_refinement(
+        chat_id, "Пошлая Молли", actor_id=user_id
+    ) is False

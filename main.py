@@ -1,3 +1,5 @@
+"""Точка входа Neurovia: настройка логирования и жизненный цикл приложения."""
+
 import logging
 from pathlib import Path
 

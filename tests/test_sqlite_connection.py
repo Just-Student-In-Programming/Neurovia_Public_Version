@@ -1,5 +1,3 @@
-import sqlite3
-
 import pytest
 
 from storage.sqlite_connection import connect_database

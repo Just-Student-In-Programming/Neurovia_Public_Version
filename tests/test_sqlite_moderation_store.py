@@ -399,3 +399,31 @@ def test_first_seen_registration_is_atomic_under_concurrency(tmp_path):
     assert summary["username"] == "new_user"
     assert summary["first_name"] == "New"
     assert summary["last_name"] == "User"
+
+
+def test_monthly_users_registry_counts_events_and_filters_by_last_seen(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+
+    store.record_user_event(101, event_key="recent-1", now=now - timedelta(days=10))
+    store.record_user_event(101, event_key="recent-2", now=now - timedelta(days=9))
+    store.record_user_event(102, event_key="old", now=now - timedelta(days=35))
+
+    monthly = store.list_monthly_users(days=30, now=now)
+    assert [item["user_id"] for item in monthly] == [101]
+    assert monthly[0]["total_messages"] == 2
+    assert monthly[0]["first_seen_at"] is not None
+    assert monthly[0]["last_seen_at"] == (now - timedelta(days=9)).isoformat(timespec="microseconds")
+    assert store.count_monthly_users(days=30, now=now) == 1
+    assert store.list_recent_users(now=now) == []
+
+
+def test_username_lookup_ignores_at_prefix_and_case(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+    store.register_user_if_new(12345, username="TestUser")
+    store.record_user_event(12345, event_key="lookup", now=now)
+
+    assert store.find_user_id_by_username("@testuser") == 12345
+    assert store.find_user_id_by_username("TESTUSER") == 12345
+    assert store.find_user_id_by_username("@missing") is None

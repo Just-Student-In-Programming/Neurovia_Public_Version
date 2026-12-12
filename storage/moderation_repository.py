@@ -105,6 +105,28 @@ class ModerationRepository:
         """Возвращает количество недавно активных пользователей."""
         return self.store.count_recent_users()
 
+    def list_monthly_users(
+        self, limit: int = 10, offset: int = 0, days: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Возвращает страницу пользователей с активностью за последние дни."""
+        return self.store.list_monthly_users(limit=limit, offset=offset, days=days)
+
+    def count_monthly_users(self, days: int = 30) -> int:
+        """Возвращает число пользователей с активностью за последние дни."""
+        return self.store.count_monthly_users(days=days)
+
+    def find_user_id_by_username(self, username: str) -> int | None:
+        """Ищет пользователя по Telegram username."""
+        return self.store.find_user_id_by_username(username)
+
+    def record_user_event(self, user_id: int, *, event_key: str | None = None) -> bool:
+        """Фиксирует обращение пользователя для месячной статистики."""
+        return self.store.record_user_event(user_id, event_key=event_key)
+
+    def is_user_blocked(self, user_id: int) -> bool:
+        """Проверяет постоянную блокировку пользователя без изменения его профиля."""
+        return self.store.is_user_blocked(user_id)
+
     def count_blocked_users(self) -> int:
         """Возвращает количество заблокированных пользователей."""
         return self.store.count_blocked_users()

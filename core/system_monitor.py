@@ -1,7 +1,6 @@
 """Собирает показатели ресурсов процесса и системы для команд просмотра состояния."""
 from __future__ import annotations
 from pathlib import Path
-import time
 import psutil
 
 from core.timezone_config import BOT_TZ

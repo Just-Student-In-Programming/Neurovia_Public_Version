@@ -46,7 +46,7 @@ def test_admin_commands_are_filtered_to_configured_admins_in_admin_group(monkeyp
     bot = FakeBot()
     register_admin_handlers(bot)
 
-    assert set(bot.registered) == {"console", "help", "status", "diagnostics", "moderation", "user", "blacklist", "block", "unblock", "unmute"}
+    assert set(bot.registered) == {"console", "help", "status", "diagnostics", "moderation", "users", "user", "blacklist", "block", "unblock", "unmute"}
     assert len(bot.extra_message_handlers) == 1
     allowed = SimpleNamespace(
         from_user=SimpleNamespace(id=2021352821),
@@ -793,7 +793,8 @@ def test_admin_command_catalogue_contains_usage_category_and_access_metadata():
     assert all(command.name and command.description and command.category for command in COMMANDS)
     assert "/wipe" in control_help
     assert "Только владелец" in control_help
-    assert "/user ID" in admin_help
+    assert "/user [ID|@username]" in admin_help
+    assert "/users" in admin_help
 
 
 def test_admin_is_visible_in_moderation_but_cannot_be_blocked(monkeypatch):
@@ -863,3 +864,111 @@ def test_admin_is_visible_in_moderation_but_cannot_be_blocked(monkeypatch):
     bot.registered["block"][1](block_command)
     assert bot.replies[-1][1] == "Администратор исключён из санкций."
     assert repository.blocked_calls == []
+
+
+def test_monthly_users_command_and_callback_pagination(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -5469507329)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({2021352821}))
+
+    class MonthlyRepository:
+        def count_monthly_users(self, *, days=30):
+            assert days == 30
+            return 11
+
+        def find_user_id_by_username(self, username):
+            assert username == "@tester"
+            return 777
+
+        def list_monthly_users(self, *, limit=10, offset=0, days=30):
+            return [
+                {
+                    "user_id": user_id,
+                    "username": f"user{user_id}",
+                    "first_name": f"User{user_id}",
+                    "last_name": None,
+                    "is_blocked": False,
+                    "mute_until": None,
+                    "total_messages": 3,
+                }
+                for user_id in range(offset + 1, min(offset + limit, 11) + 1)
+            ]
+
+        def get_user_summary(self, user_id):
+            return {
+                "user_id": user_id, "username": "tester", "first_name": "Test",
+                "last_name": None, "first_seen_at": None, "last_seen_at": None,
+                "total_messages_30d": 3, "activity_24h": {},
+                "rejection_categories_24h": {}, "admin_actions_24h": [],
+                "is_blocked": False, "blocked_at": None, "blocked_by": None,
+                "mute_until": None, "mute_count_24h": 0,
+                "muted_attempts_24h": 0, "rejected_messages_24h": 0,
+            }
+
+    bot = FakeBot()
+    register_admin_handlers(bot, moderation_repository=MonthlyRepository())
+    admin_message = SimpleNamespace(
+        from_user=SimpleNamespace(id=2021352821),
+        chat=SimpleNamespace(id=-5469507329),
+        text="/users",
+    )
+    bot.registered["users"][1](admin_message)
+    assert "ПОЛЬЗОВАТЕЛИ (30 ДНЕЙ)" in bot.replies[-1][1]
+    assert "Всего активных: <b>11</b>" in bot.replies[-1][1]
+    buttons = [
+        button.callback_data
+        for row in bot.replies[-1][2]["reply_markup"].keyboard
+        for button in row
+    ]
+    assert "nvadmin:users:1" in buttons
+
+    call = SimpleNamespace(
+        id="monthly-page",
+        data="nvadmin:users:1",
+        from_user=admin_message.from_user,
+        message=SimpleNamespace(
+            chat=admin_message.chat,
+            message_id=99,
+        ),
+    )
+    predicate, callback = next(
+        pair for pair in bot.callback_handlers
+        if pair[0](call)
+    )
+    callback(call)
+    assert "Страница 2 из 2" in bot.edits[-1][0]
+
+
+def test_user_command_resolves_username_and_renders_visit_statistics(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -5469507329)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({2021352821}))
+
+    class UserRepository:
+        def find_user_id_by_username(self, username):
+            assert username == "@tester"
+            return 777
+
+        def get_user_summary(self, user_id):
+            assert user_id == 777
+            return {
+                "user_id": user_id, "username": "tester", "first_name": "Test",
+                "last_name": "User", "first_seen_at": "2026-11-01T10:00:00+00:00",
+                "last_seen_at": "2026-12-12T10:00:00+00:00", "total_messages_30d": 12,
+                "activity_24h": {}, "rejection_categories_24h": {},
+                "admin_actions_24h": [], "is_blocked": False, "blocked_at": None,
+                "blocked_by": None, "mute_until": None, "mute_count_24h": 0,
+                "muted_attempts_24h": 0, "rejected_messages_24h": 0,
+            }
+
+    bot = FakeBot()
+    register_admin_handlers(bot, moderation_repository=UserRepository())
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=2021352821),
+        chat=SimpleNamespace(id=-5469507329),
+        text="/user @tester",
+    )
+    bot.registered["user"][1](message)
+    card = bot.replies[-1][1]
+    assert "Telegram ID: <code>777</code>" in card
+    assert "Первый визит:" in card
+    assert "Последний визит:" in card
+    assert "Обращений за 30 дней: <b>12</b>" in card

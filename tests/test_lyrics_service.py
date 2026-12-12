@@ -222,7 +222,6 @@ def test_candidates_matching_multiple_independent_clues_rank_first():
     ]
 
 
-
 def test_artist_hint_with_sings_word_searches_artist_catalog(monkeypatch):
     fake_genius = FakeGenius()
     monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
@@ -236,7 +235,6 @@ def test_artist_hint_with_sings_word_searches_artist_catalog(monkeypatch):
 
     assert fake_genius.artist_search_calls == 1
     assert fake_genius.title_search_calls == 1
-
 
 
 def test_ai_extracts_lyric_fragments_from_casual_voice_message():
@@ -540,7 +538,6 @@ def test_lyric_match_rejects_words_scattered_across_different_verses():
     )
 
 
-
 def test_short_artist_followup_uses_artist_catalog_with_previous_lyric_context(monkeypatch):
     class ArtistGenius(FakeGenius):
         def search_all(self, query, per_page=5):
@@ -593,7 +590,6 @@ def test_short_artist_followup_uses_artist_catalog_with_previous_lyric_context(m
     assert result["candidates"][0]["title"] == "Буду твоим пёсиком"
 
 
-
 def test_lyric_match_supports_english_phrases():
     service = LyricsService()
 
@@ -601,7 +597,6 @@ def test_lyric_match_supports_english_phrases():
         "I wanna dance with somebody",
         "I wanna dance with somebody, I wanna feel the heat with somebody.",
     )
-
 
 
 def test_lyric_verification_checks_at_most_five_candidates():
@@ -708,7 +703,6 @@ def test_candidate_verification_stops_between_candidates_when_cancelled():
     assert genius.calls == 1
 
 
-
 def test_genius_semaphore_wait_observes_cancellation():
     import threading
     import time
@@ -737,7 +731,6 @@ def test_genius_semaphore_wait_observes_cancellation():
     assert result is None
     assert called == []
     assert elapsed < 0.5
-
 
 
 def test_lrclib_song_lookup_returns_and_caches_lyric_payload(monkeypatch):
@@ -1081,7 +1074,6 @@ def test_lrclib_retry_after_accepts_http_date(monkeypatch):
     service = LyricsService()
     assert service._lrclib_search({"q": "Nightcall"}) == []
     assert service._lrclib_retry_at > time.monotonic()
-
 
 
 def test_lrclib_no_match_logs_a_specific_reason(monkeypatch, caplog):
@@ -1557,7 +1549,6 @@ def test_title_only_lrclib_lookup_still_rejects_genuinely_ambiguous_results(monk
     assert service.find_lyrics_record("Nightcall") is None
 
 
-
 def test_two_word_lyric_match_requires_exact_contiguous_words():
     service = LyricsService()
 
@@ -1791,3 +1782,249 @@ def test_genius_title_fallback_rejects_artist_only_token_match(monkeypatch, capl
     assert "reason=genius_candidates_rejected" in caplog.text
     assert "genius_candidates=1" in caplog.text
 
+
+def test_lrclib_duplicate_releases_choose_the_most_complete_lyrics(monkeypatch):
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", None)
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "mimimamamu",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    records = [
+        {
+            "id": 101,
+            "trackName": "mimimamamu",
+            "artistName": "Artist A",
+            "plainLyrics": "Short version.",
+        },
+        {
+            "id": 202,
+            "trackName": "Mimimamamu",
+            "artistName": "Artist A",
+            "plainLyrics": "Full version.\nSecond line.\nThird line.",
+        },
+    ]
+    monkeypatch.setattr(
+        service,
+        "_lrclib_search",
+        lambda *_args, **_kwargs: records,
+    )
+
+    found = service.find_lyrics_record("mimimamamu", require_lyrics=True)
+
+    assert found is not None
+    assert found["id"] == 202
+    assert found["plainLyrics"] == records[1]["plainLyrics"]
+
+
+def test_genius_duplicate_releases_do_not_trigger_ambiguous_fallback(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "mimimamamu",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {
+            "candidates": [
+                {
+                    "artist": "Artist A",
+                    "title": "mimimamamu",
+                    "url": "https://genius.com/artist-a-mimimamamu",
+                },
+                {
+                    "artist": "Artist A",
+                    "title": "Mimimamamu",
+                    "url": "https://genius.com/artist-a-mimimamamu-album",
+                },
+            ]
+        },
+    )
+    genius = SimpleNamespace(
+        search_song=Mock(return_value=SimpleNamespace(
+            lyrics="Complete verified lyrics for mimimamamu."
+        )),
+        _session=Mock(),
+    )
+    monkeypatch.setattr(
+        lyrics_module.lyricsgenius,
+        "Genius",
+        lambda *_args, **_kwargs: genius,
+    )
+
+    found = service.find_lyrics_record("mimimamamu", require_lyrics=True)
+
+    assert found is not None
+    assert found["provider"] == "GENIUS"
+    assert found["artistName"] == "Artist A"
+    genius.search_song.assert_called_once_with("mimimamamu", "Artist A")
+    genius._session.close.assert_called_once_with()
+
+
+def test_find_lyrics_candidates_returns_distinct_artists_for_same_title(monkeypatch):
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", None)
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "mimimamamu",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_lrclib_search",
+        lambda *_args, **_kwargs: [
+            {
+                "id": 301,
+                "trackName": "mimimamamu",
+                "artistName": "Artist A",
+                "plainLyrics": "Lyrics by artist A.",
+            },
+            {
+                "id": 302,
+                "trackName": "Mimimamamu",
+                "artistName": "Artist B",
+                "plainLyrics": "Lyrics by artist B.",
+            },
+        ],
+    )
+
+    candidates = service.find_lyrics_candidates("mimimamamu", limit=5)
+
+    assert [(artist, title) for artist, title, _source, _record in candidates] == [
+        ("Artist A", "mimimamamu"),
+        ("Artist B", "Mimimamamu"),
+    ]
+    assert all(source == "LRCLIB" for _artist, _title, source, _record in candidates)
+    assert all(record["plainLyrics"] for _artist, _title, _source, record in candidates)
+
+
+def test_find_lyrics_candidates_can_resolve_distinct_genius_artists(monkeypatch):
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
+    service = LyricsService()
+    monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {
+            "candidates": [
+                {
+                    "artist": "Artist A",
+                    "title": "mimimamamu",
+                    "url": "https://genius.com/artist-a-mimimamamu",
+                },
+                {
+                    "artist": "Artist B",
+                    "title": "mimimamamu",
+                    "url": "https://genius.com/artist-b-mimimamamu",
+                },
+            ]
+        },
+    )
+
+    class FakeGenius:
+        def __init__(self, *_args, **_kwargs):
+            self._session = SimpleNamespace(close=lambda: None)
+
+        def search_song(self, title, artist):
+            return SimpleNamespace(lyrics=f"Verified lyrics for {artist}.")
+
+    monkeypatch.setattr(
+        lyrics_module.lyricsgenius,
+        "Genius",
+        FakeGenius,
+    )
+
+    candidates = service.find_lyrics_candidates("mimimamamu")
+
+    assert [(artist, title, source) for artist, title, source, _record in candidates] == [
+        ("Artist A", "mimimamamu", "GENIUS"),
+        ("Artist B", "mimimamamu", "GENIUS"),
+    ]
+    assert all(record["plainLyrics"] for *_prefix, record in candidates)
+
+
+def test_genius_same_title_by_different_artists_remains_ambiguous(monkeypatch):
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
+    service = LyricsService()
+    monkeypatch.setattr(
+        service,
+        "_parse_song_query",
+        lambda _query: {
+            "track_name": "mimimamamu",
+            "artist_name": None,
+            "lyric_fragment": None,
+        },
+    )
+    monkeypatch.setattr(service, "_lrclib_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        service,
+        "search",
+        lambda *_args, **_kwargs: {
+            "candidates": [
+                {"artist": "Artist A", "title": "mimimamamu"},
+                {"artist": "Artist B", "title": "mimimamamu"},
+            ]
+        },
+    )
+
+    assert service.find_lyrics_record(
+        "mimimamamu",
+        require_lyrics=True,
+    ) is None
+
+
+def test_lyric_match_score_accepts_phonetic_asr_spelling():
+    """Accept a common Cyrillic ASR spelling of a Latin artist name."""
+    from services.lyrics_service import _lyric_match_score
+
+    assert _lyric_match_score("стафар", "Snapfire") >= 0.60
+    assert _lyric_match_score(
+        "удалю доту чтобы не видеть стафар",
+        "удалю доту чтобы не видеть Snapfire",
+    ) >= 0.80
+
+
+def test_lyric_match_score_rejects_weak_keyword_overlap():
+    """Reject candidates that share too few significant lyric words."""
+    from services.lyrics_service import _lyric_match_score
+
+    assert _lyric_match_score(
+        "удалю доту чтобы не видеть стафар",
+        "сегодня хороший день и новая песня",
+    ) < 0.60
+
+
+def test_genius_candidate_keeps_medium_confidence_for_user_selection():
+    """Keep a fuzzy but plausible lyric match available without auto-selecting it."""
+    class FakeGenius:
+        def search_song(self, title, artist):
+            return SimpleNamespace(lyrics="Snapfire")
+
+    candidate = {"artist": "Artist", "title": "Song", "url": ""}
+    verified = LyricsService()._verify_lyric_candidates(
+        FakeGenius(),
+        [candidate],
+        ["стафар"],
+    )
+
+    assert len(verified) == 1
+    assert 0.60 <= verified[0]["_match_score"] < 0.80
