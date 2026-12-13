@@ -187,3 +187,13 @@ def test_clean_music_clue_removes_correction_and_artist_author_markers():
     assert clean_music_clue(
         "не то время и стекло исполняет"
     ) == "время и стекло"
+
+
+
+def test_clean_music_clue_removes_bot_found_prefix():
+    assert clean_music_clue(
+        "🎵 Нашёл: Exile, STOPBAN & DILBLIN — MiMiMaMaMu"
+    ) == "Exile, STOPBAN & DILBLIN — MiMiMaMaMu"
+    assert clean_music_clue(
+        "Нашел: Exile, STOPBAN & DILBLIN — MiMiMaMaMu"
+    ) == "Exile, STOPBAN & DILBLIN — MiMiMaMaMu"

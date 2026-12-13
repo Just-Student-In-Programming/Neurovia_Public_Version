@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from pathlib import Path
 from typing import Any
 
 from storage.sqlite_connection import connect_database
+
+logger = logging.getLogger(__name__)
 
 
 class SQLiteModerationStore:
@@ -20,6 +25,10 @@ class SQLiteModerationStore:
     EPISODE_WINDOW_SECONDS = 60
     ESCALATION_WINDOW_SECONDS = 24 * 60 * 60
     ADMIN_ALERT_COOLDOWN_SECONDS = 24 * 60 * 60
+    USER_EVENT_RETENTION_DAYS = 90
+    ATTEMPT_RETENTION_HOURS = 24
+    RETENTION_PRUNE_WRITE_INTERVAL = 1_000
+    RETENTION_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
     def __init__(self, database_path: str | Path, *, timeout: float = 5.0) -> None:
         if timeout <= 0:
@@ -27,6 +36,9 @@ class SQLiteModerationStore:
         self.database_path = Path(database_path)
         self.timeout = float(timeout)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._retention_lock = threading.Lock()
+        self._writes_since_retention_prune = 0
+        self._last_retention_prune = monotonic()
         self._initialize()
 
     @contextmanager
@@ -85,6 +97,10 @@ class SQLiteModerationStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_moderation_user_events_user_time "
                 "ON moderation_user_events(user_id, occurred_at DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_moderation_user_events_time "
+                "ON moderation_user_events(occurred_at)"
             )
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_moderation_user_events_key "
@@ -190,6 +206,10 @@ class SQLiteModerationStore:
                 CREATE INDEX IF NOT EXISTS idx_moderation_attempts_user_time
                 ON moderation_attempts (user_id, attempted_at)
                 """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_moderation_attempts_time "
+                "ON moderation_attempts(attempted_at)"
             )
             connection.execute(
                 """
@@ -317,6 +337,61 @@ class SQLiteModerationStore:
             )
             return exists is None
 
+    def prune_retention(self, *, now: datetime | None = None) -> dict[str, int]:
+        """Удаляет только истёкшие operational events и попытки, сохраняя audit history."""
+        current = self._now(now)
+        events_cutoff = (
+            current - timedelta(days=self.USER_EVENT_RETENTION_DAYS)
+        ).isoformat(timespec="microseconds")
+        attempts_cutoff = (
+            current - timedelta(hours=self.ATTEMPT_RETENTION_HOURS)
+        ).isoformat(timespec="microseconds")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            events = connection.execute(
+                "DELETE FROM moderation_user_events WHERE occurred_at < ?",
+                (events_cutoff,),
+            ).rowcount
+            attempts = connection.execute(
+                "DELETE FROM moderation_attempts WHERE attempted_at < ?",
+                (attempts_cutoff,),
+            ).rowcount
+        return {
+            "user_events": max(0, events),
+            "attempts": max(0, attempts),
+        }
+
+    def _maybe_prune_retention(self, *, now: datetime | None = None) -> None:
+        """Периодически очищает operational tables независимо от активности конкретного user_id."""
+        current_monotonic = monotonic()
+        with self._retention_lock:
+            self._writes_since_retention_prune += 1
+            due = (
+                self._writes_since_retention_prune
+                >= self.RETENTION_PRUNE_WRITE_INTERVAL
+                or current_monotonic - self._last_retention_prune
+                >= self.RETENTION_PRUNE_INTERVAL_SECONDS
+            )
+            if not due:
+                return
+            self._writes_since_retention_prune = 0
+            self._last_retention_prune = current_monotonic
+        try:
+            deleted = self.prune_retention(now=now)
+            if deleted["user_events"] or deleted["attempts"]:
+                logger.info(
+                    "[MODERATION][RETENTION] user_events=%s attempts=%s",
+                    deleted["user_events"],
+                    deleted["attempts"],
+                )
+        except (OSError, sqlite3.Error):
+            with self._retention_lock:
+                # Back off after a busy/failed cleanup instead of retrying on
+                # every incoming update and adding pressure to the same database.
+                self._writes_since_retention_prune = 0
+                self._last_retention_prune = current_monotonic
+            logger.exception("[MODERATION][RETENTION] pruning failed")
+
     def record_user_event(
         self, user_id: int, *, event_key: str | None = None,
         now: datetime | None = None,
@@ -324,6 +399,7 @@ class SQLiteModerationStore:
         """Сохраняет одно уникальное обращение пользователя для месячной статистики."""
         self._validate_user_id(user_id)
         stamp = self._stamp(now)
+        self._maybe_prune_retention(now=now)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._ensure_user(connection, user_id, None, now)
@@ -414,6 +490,7 @@ class SQLiteModerationStore:
         """Сохраняет входящий апдейт и применяет общие пороги: предупреждения и ограничение после одиннадцатого апдейта."""
         self._validate_user_id(user_id)
         current = self._now(now)
+        self._maybe_prune_retention(now=current)
         stamp = current.isoformat(timespec="microseconds")
         cutoff = (current - timedelta(seconds=self.EPISODE_WINDOW_SECONDS)).isoformat(timespec="microseconds")
         with self._connection() as connection:
@@ -820,6 +897,171 @@ class SQLiteModerationStore:
                 "retry_after": retry_after,
                 "limit": limit,
                 "action": action,
+                "timestamp": stamp,
+            }
+
+    def reclassify_activity(
+        self,
+        user_id: int,
+        *,
+        source_action: str,
+        action: str,
+        timestamp: str,
+        limit: int,
+        warning_at: int | None = None,
+        enforce_mute: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Атомарно переносит конкретную запись активности между категориями."""
+        self._validate_user_id(user_id)
+        if not source_action or not isinstance(source_action, str):
+            raise ValueError("source_action must be non-empty")
+        if not action or not isinstance(action, str):
+            raise ValueError("action must be non-empty")
+        if not isinstance(timestamp, str) or not timestamp:
+            raise ValueError("timestamp must be non-empty")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be positive")
+        if warning_at is not None and (
+            not isinstance(warning_at, int)
+            or isinstance(warning_at, bool)
+            or not 1 <= warning_at <= limit
+        ):
+            raise ValueError("warning_at must be between 1 and limit")
+        if source_action == action:
+            return {
+                "allowed": True,
+                "status": "allowed",
+                "count_60s": 0,
+                "warning": False,
+                "action": action,
+                "timestamp": timestamp,
+            }
+
+        current = self._now(now)
+        stamp = current.isoformat(timespec="microseconds")
+        cutoff_24h = (current - timedelta(hours=24)).isoformat(timespec="microseconds")
+        cutoff_60s = (current - timedelta(seconds=60)).isoformat(timespec="microseconds")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            user = self._ensure_user(connection, user_id, None, current)
+
+            def read_stamps(category: str) -> list[str]:
+                row = connection.execute(
+                    "SELECT timestamps FROM moderation_activity WHERE user_id = ? AND action = ?",
+                    (user_id, category),
+                ).fetchone()
+                try:
+                    values = json.loads(row["timestamps"]) if row else []
+                except (TypeError, ValueError):
+                    values = []
+                return [
+                    value for value in values
+                    if isinstance(value, str) and value >= cutoff_24h
+                ]
+
+            source_stamps = read_stamps(source_action)
+            try:
+                source_stamps.remove(timestamp)
+            except ValueError as exc:
+                raise ValueError("Source moderation activity entry was not found") from exc
+
+            target_stamps = read_stamps(action)
+            target_stamps.append(timestamp)
+            target_stamps.sort()
+            connection.execute(
+                """INSERT INTO moderation_activity(user_id, action, timestamps)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id, action) DO UPDATE SET timestamps=excluded.timestamps""",
+                (user_id, source_action, json.dumps(source_stamps)),
+            )
+            connection.execute(
+                """INSERT INTO moderation_activity(user_id, action, timestamps)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id, action) DO UPDATE SET timestamps=excluded.timestamps""",
+                (user_id, action, json.dumps(target_stamps)),
+            )
+            connection.execute(
+                "UPDATE moderation_users SET last_activity_at = ? WHERE user_id = ?",
+                (stamp, user_id),
+            )
+
+            recent_stamps = [value for value in target_stamps if value > cutoff_60s]
+            count_60s = len(recent_stamps)
+            active_mute = None
+            if enforce_mute and user["mute_until"] and user["mute_until"] > stamp:
+                active_mute = connection.execute(
+                    """SELECT id, mute_seconds FROM moderation_mutes
+                       WHERE user_id = ? AND mute_until = ?
+                       ORDER BY id DESC LIMIT 1""",
+                    (user_id, user["mute_until"]),
+                ).fetchone()
+                if active_mute is not None:
+                    connection.execute(
+                        "UPDATE moderation_mutes SET rejected_during_mute = rejected_during_mute + 1 WHERE id = ?",
+                        (active_mute["id"],),
+                    )
+                if active_mute is None or int(active_mute["mute_seconds"]) >= self.MUTE_SECONDS:
+                    return {
+                        "allowed": False, "status": "muted", "count_60s": count_60s,
+                        "mute_until": user["mute_until"],
+                        "mute_seconds": int(active_mute["mute_seconds"]) if active_mute else None,
+                        "limit": limit, "action": action, "timestamp": timestamp,
+                    }
+                mute_seconds = self.MUTE_SECONDS
+                until = (current + timedelta(seconds=mute_seconds)).isoformat(timespec="microseconds")
+                connection.execute(
+                    """INSERT INTO moderation_mutes
+                       (user_id, username, muted_at, mute_until, trigger_rejections, mute_seconds)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (user_id, user["username"], stamp, until, count_60s, mute_seconds),
+                )
+                connection.execute(
+                    "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
+                    (until, user_id),
+                )
+                return {
+                    "allowed": False, "status": "long_muted", "count_60s": count_60s,
+                    "mute_until": until, "mute_seconds": mute_seconds,
+                    "limit": limit, "action": action, "escalated": True,
+                    "timestamp": timestamp,
+                }
+
+            if enforce_mute and count_60s > limit:
+                mute_seconds = self.SHORT_MUTE_SECONDS
+                until = (current + timedelta(seconds=mute_seconds)).isoformat(timespec="microseconds")
+                connection.execute(
+                    """INSERT INTO moderation_mutes
+                       (user_id, username, muted_at, mute_until, trigger_rejections, mute_seconds)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (user_id, user["username"], stamp, until, count_60s, mute_seconds),
+                )
+                connection.execute(
+                    "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
+                    (until, user_id),
+                )
+                return {
+                    "allowed": False, "status": "short_muted", "count_60s": count_60s,
+                    "mute_until": until, "mute_seconds": mute_seconds,
+                    "limit": limit, "action": action, "timestamp": timestamp,
+                }
+
+            threshold = warning_at if warning_at is not None else (limit + 1) // 2
+            retry_after = (
+                max(0.0, 60.0 - (current - datetime.fromisoformat(recent_stamps[0])).total_seconds())
+                if count_60s > limit and recent_stamps else 0.0
+            )
+            return {
+                "allowed": count_60s <= limit,
+                "status": "warning" if count_60s == threshold else "allowed",
+                "count_60s": count_60s,
+                "count_24h": len(target_stamps),
+                "warning": count_60s == threshold,
+                "retry_after": retry_after,
+                "limit": limit,
+                "action": action,
+                "timestamp": timestamp,
             }
 
     def unmute_user(self, user_id: int, *, admin_id: int | None = None,

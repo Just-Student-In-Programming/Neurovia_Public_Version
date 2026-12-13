@@ -230,6 +230,10 @@ def register_media_handlers(
                     request_type="voice",
                     guard_checked=guard_decision is not None,
                     guard_decision=guard_decision,
+                    routing_context=(
+                        getattr(getattr(message, "reply_to_message", None), "text", None)
+                        or getattr(getattr(message, "reply_to_message", None), "caption", None)
+                    ),
                 )
             else:
                 bot.reply_to(message, "Не получилось разобрать речь. Попробуй ещё раз.")

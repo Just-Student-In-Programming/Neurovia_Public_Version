@@ -75,11 +75,13 @@ class ModeManager:
         return session_id
 
     def get(self, chat_id: Hashable, default=None):
+        """Return the active mode for a chat, or default when no mode exists."""
         with self._lock:
             entry = self._active_entry(chat_id)
             return entry.mode if entry is not None else default
 
     def get_session_id(self, chat_id: Hashable) -> str | None:
+        """Return the active session identifier for a chat, if present."""
         with self._lock:
             entry = self._active_entry(chat_id)
             return entry.session_id if entry is not None else None
@@ -107,6 +109,7 @@ class ModeManager:
             return len(keys)
 
     def clear(self) -> None:
+        """Remove all tracked chat modes and their session identifiers."""
         with self._lock:
             self._states.clear()
 

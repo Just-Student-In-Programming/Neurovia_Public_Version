@@ -241,3 +241,25 @@ def test_renderer_markdown_failure_falls_back_to_readable_plain_text(monkeypatch
     assert bot.calls[0]["text"] == "Важный текст и ссылка"
     assert "**" not in bot.calls[0]["text"]
     assert "[ссылка]" not in bot.calls[0]["text"]
+
+
+
+def test_markdown_fallback_preserves_python_identifiers_and_math():
+    source = (
+        "Пример кода:\n"
+        "```python\n"
+        "class Example:\n"
+        "    def __init__(self):\n"
+        "        return 2 * 3 * 4\n"
+        "\n"
+        'if __name__ == "__main__":\n'
+        "    Example()\n"
+        "```\n"
+        "Итог: **готово**"
+    )
+    rendered = MessageRenderer._markdown_to_plain_text(source)
+    assert "def __init__(self):" in rendered
+    assert 'if __name__ == "__main__":' in rendered
+    assert "return 2 * 3 * 4" in rendered
+    assert "Итог: готово" in rendered
+    assert "```" not in rendered

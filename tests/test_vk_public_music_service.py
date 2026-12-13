@@ -143,7 +143,13 @@ def test_vk_search_rejects_posts_without_audio():
     assert results is None
 
 
-def test_music_search_uses_vk_only_after_other_providers_find_nothing():
+def test_music_search_uses_vk_only_after_other_providers_find_nothing(monkeypatch):
+    # This test verifies provider fallback, not the persistent search cache.
+    monkeypatch.setattr(
+        "services.music_service.config.MUSIC_CACHE_ENABLED",
+        False,
+        raising=False,
+    )
     service = MusicService()
     try:
         service._search_youtube = lambda query, max_results: []

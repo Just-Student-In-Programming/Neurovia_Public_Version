@@ -1,3 +1,5 @@
+"""Prompt templates for the assistant's supported conversational roles."""
+
 ROLE_PROMPTS = {
     "friend": """
 Be an easygoing, close-feeling conversation partner. No formality, interrogation,

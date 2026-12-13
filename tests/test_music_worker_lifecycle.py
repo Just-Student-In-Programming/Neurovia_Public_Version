@@ -15,6 +15,7 @@ class FakeBot:
         self.result_messages = []
         self.callback_handlers = []
         self.message_handlers = []
+        self.edited_messages = []
 
     def message_handler(self, **kwargs):
         def register(function):
@@ -51,7 +52,8 @@ class FakeBot:
     def answer_callback_query(self, *_args, **_kwargs):
         return None
 
-    def edit_message_text(self, *_args, **_kwargs):
+    def edit_message_text(self, *args, **kwargs):
+        self.edited_messages.append((args, kwargs))
         return None
 
     def send_chat_action(self, *_args, **_kwargs):
@@ -516,6 +518,7 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     try:
         callback_handler(callback)
         assert download_started.wait(timeout=1)
+        assert bot.edited_messages[0][1].get("reply_markup") is None
         callback_handler(callback)
         time.sleep(0.05)
         assert len(download_calls) == 1
@@ -1177,6 +1180,7 @@ def test_audio_no_results_are_recorded_in_user_log(caplog):
         assert "status=no_results" in caplog.text
         assert "chat=903" in caplog.text
         assert "text=" in caplog.text
+        assert "[MUSIC][AUDIO][ERROR]" not in caplog.text
         no_results_records = [
             record for record in caplog.records
             if record.name == "music.search"
@@ -1241,6 +1245,56 @@ def test_music_query_over_500_characters_is_rejected_before_guard_or_provider():
         assert any(
             "500 символов" in message_text
             for _chat_id, message_text, _kwargs in bot.sent
+        )
+    finally:
+        cancel_search(shutdown=True, wait_timeout=1)
+
+
+
+def test_empty_candidate_audio_search_falls_back_to_original_query():
+    lyrics_service = MagicMock()
+    lyrics_service.search.return_value = {
+        "candidates": [{
+            "artist": "Exile, STOPBAN & DILBLIN",
+            "title": "MiMiMaMaMu",
+            "_match_score": 1.0,
+        }]
+    }
+    music_service = MagicMock()
+    music_service.search_candidates.return_value = []
+    music_service.search.return_value = [{
+        "title": "MiMiMaMaMu",
+        "artist": "Exile, STOPBAN & DILBLIN",
+        "url": "https://example.com/mimimamamu",
+        "duration": 120,
+        "source": "Test",
+    }]
+    bot, (execute_search, _, cancel_search) = make_handlers(
+        lyrics_service,
+        music_service,
+    )
+
+    try:
+        execute_search(
+            900,
+            "Exile, STOPBAN & DILBLIN — MiMiMaMaMu",
+            actor_id=900,
+        )
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(
+            text.startswith("🎧 Выбери подходящую песню")
+            for _chat_id, text, _kwargs in bot.sent
+        ):
+            time.sleep(0.01)
+
+        music_service.search_candidates.assert_called_once()
+        music_service.search.assert_called_once_with(
+            "Exile, STOPBAN & DILBLIN — MiMiMaMaMu"
+        )
+        assert any(
+            text.startswith("🎧 Выбери подходящую песню")
+            for _chat_id, text, _kwargs in bot.sent
         )
     finally:
         cancel_search(shutdown=True, wait_timeout=1)

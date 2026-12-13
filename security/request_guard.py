@@ -45,6 +45,7 @@ class _UserState:
     last_seen_at: float = 0.0
     activity_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
     activity_in_progress: int = 0
+    activity_timestamps: dict[int, str] = field(default_factory=dict)
 
 
 class RequestGuard:
@@ -75,6 +76,7 @@ class RequestGuard:
         ] | None = None,
         on_limit_warning: Callable[[int, str, int, int, int | None], None] | None = None,
         activity_recorder: Callable[..., dict] | None = None,
+        activity_reclassifier: Callable[..., dict] | None = None,
     ) -> None:
         if requests_per_minute < 1:
             raise ValueError("requests_per_minute must be positive")
@@ -96,6 +98,8 @@ class RequestGuard:
             raise TypeError("on_limit_warning must be callable")
         if activity_recorder is not None and not callable(activity_recorder):
             raise TypeError("activity_recorder must be callable")
+        if activity_reclassifier is not None and not callable(activity_reclassifier):
+            raise TypeError("activity_reclassifier must be callable")
 
         limits = dict(request_limits or {})
         for category, limit in limits.items():
@@ -123,6 +127,7 @@ class RequestGuard:
         self._on_rejection = on_rejection
         self._on_limit_warning = on_limit_warning
         self._activity_recorder = activity_recorder
+        self._activity_reclassifier = activity_reclassifier
 
         self._users: dict[int, _UserState] = {}
         self._global_in_flight = 0
@@ -172,7 +177,8 @@ class RequestGuard:
                 state.category_last_request_at.pop(category, None)
         for category, requests in list(state.requests.items()):
             while requests and now - requests[0][1] >= self.window_seconds:
-                requests.popleft()
+                expired_request_id, _ = requests.popleft()
+                state.activity_timestamps.pop(expired_request_id, None)
             if not requests:
                 state.requests.pop(category, None)
 
@@ -264,6 +270,7 @@ class RequestGuard:
                 now = monotonic()
 
         should_record_activity = False
+        activity_timestamp = None
         try:
             with self._lock:
                 self._prune(now)
@@ -409,6 +416,7 @@ class RequestGuard:
                         limit_warning = bool(activity_result.get("warning"))
                         limit_count = activity_result.get("count_60s")
                         limit_value = limit
+                        activity_timestamp = activity_result.get("timestamp")
 
                 if rejected is None:
                     with self._lock:
@@ -446,6 +454,8 @@ class RequestGuard:
                                 state.requests.setdefault(category, requests).append(
                                     (request_id, now)
                                 )
+                                if isinstance(activity_timestamp, str):
+                                    state.activity_timestamps[request_id] = activity_timestamp
                                 state.last_request_at = now
                             if cooldown_seconds is not None:
                                 state.category_last_request_at[category] = now
@@ -586,10 +596,6 @@ class RequestGuard:
         activity_lock.acquire()
         try:
             now = monotonic()
-            rejected = None
-            limit_warning = False
-            limit_count = None
-            limit_value = None
             with self._lock:
                 state = self._users.get(user_id)
                 if state is not activity_state:
@@ -612,29 +618,160 @@ class RequestGuard:
                 if source_category == category:
                     return GuardDecision(True, request_id=request_id)
 
-                # Remove the source entry even when the destination is full, so a
-                # music request is never charged to the text bucket as well.
-                state.requests[source_category].remove(request_entry)
-                if not state.requests[source_category]:
-                    state.requests.pop(source_category, None)
-
-                target = state.requests.setdefault(category, deque())
                 limit = self.request_limits.get(category, self.requests_per_minute)
-                if user_id not in self._exempt_user_ids and len(target) >= limit:
-                    retry_after = max(0.0, self.window_seconds - (now - target[0][1]))
-                    rejected = GuardDecision(
-                        False, "rate_limit", retry_after,
+                activity_timestamp = state.activity_timestamps.get(request_id)
+
+            # The per-user activity lock preserves ordering while SQLite work
+            # runs outside the process-wide RequestGuard lock.
+            persistent_result = None
+            if activity_timestamp and self._activity_reclassifier is not None:
+                try:
+                    persistent_result = self._activity_reclassifier(
+                        user_id,
+                        source_action=source_category,
+                        action=category,
+                        timestamp=activity_timestamp,
+                        limit=limit,
+                        warning_at=self._warning_thresholds.get(
+                            category, (limit + 1) // 2
+                        ),
+                        enforce_mute=True,
+                    )
+                except Exception:
+                    logger.exception(
+                        "RequestGuard persistent activity reclassification failed | user_id=%s source=%s target=%s",
+                        user_id, source_category, category,
+                    )
+                    return GuardDecision(
+                        False, "activity_store_unavailable",
                         category=category, chat_id=chat_id,
                     )
+
+            rejected = None
+            limit_warning = False
+            limit_count = None
+            limit_value = None
+            with self._lock:
+                state = self._users.get(user_id)
+                if state is not activity_state:
+                    return GuardDecision(False, "request_lease_not_found")
+                self._prune_requests(state, now)
+                request_entry = next(
+                    (
+                        entry
+                        for requests in state.requests.values()
+                        for entry in requests
+                        if entry[0] == request_id
+                    ),
+                    None,
+                )
+                if request_entry is None:
+                    if persistent_result is None:
+                        return GuardDecision(False, "request_lease_not_found")
+                    status = persistent_result.get("status")
+                    if status in {"short_muted", "long_muted"}:
+                        rejected = GuardDecision(
+                            False, "moderation_mute",
+                            retry_after=float(persistent_result.get("mute_seconds") or 60),
+                            category=category, chat_id=chat_id,
+                            limit_count=persistent_result.get("count_60s"),
+                            limit_value=limit,
+                            mute_until=persistent_result.get("mute_until"),
+                            mute_seconds=persistent_result.get("mute_seconds"),
+                            escalated=bool(persistent_result.get("escalated")),
+                        )
+                    elif status == "muted":
+                        rejected = GuardDecision(
+                            False, "active_mute",
+                            category=category, chat_id=chat_id,
+                            mute_until=persistent_result.get("mute_until"),
+                            mute_seconds=persistent_result.get("mute_seconds"),
+                        )
+                    elif not persistent_result.get("allowed", True):
+                        rejected = GuardDecision(
+                            False, "rate_limit",
+                            float(persistent_result.get("retry_after") or self.window_seconds),
+                            category=category, chat_id=chat_id,
+                            limit_count=persistent_result.get("count_60s"),
+                            limit_value=limit,
+                        )
+                    else:
+                        return GuardDecision(
+                            True,
+                            request_id=request_id,
+                            category=category,
+                            chat_id=chat_id,
+                            limit_warning=bool(persistent_result.get("warning")),
+                            limit_count=persistent_result.get("count_60s"),
+                            limit_value=limit,
+                        )
                 else:
-                    next_count = len(target) + 1
-                    limit_warning = next_count == self._warning_thresholds.get(
-                        category, (limit + 1) // 2
+                    source_category = next(
+                        saved_category
+                        for saved_category, requests in state.requests.items()
+                        if request_entry in requests
                     )
-                    limit_count = next_count
-                    limit_value = limit
-                    target.append(request_entry)
-                    state.last_seen_at = now
+                    state.requests[source_category].remove(request_entry)
+                    if not state.requests[source_category]:
+                        state.requests.pop(source_category, None)
+                    state.activity_timestamps.pop(request_id, None)
+
+                    if persistent_result is not None:
+                        status = persistent_result.get("status")
+                        if status in {"short_muted", "long_muted"}:
+                            rejected = GuardDecision(
+                                False, "moderation_mute",
+                                retry_after=float(persistent_result.get("mute_seconds") or 60),
+                                category=category, chat_id=chat_id,
+                                limit_count=persistent_result.get("count_60s"),
+                                limit_value=limit,
+                                mute_until=persistent_result.get("mute_until"),
+                                mute_seconds=persistent_result.get("mute_seconds"),
+                                escalated=bool(persistent_result.get("escalated")),
+                            )
+                        elif status == "muted":
+                            rejected = GuardDecision(
+                                False, "active_mute",
+                                category=category, chat_id=chat_id,
+                                mute_until=persistent_result.get("mute_until"),
+                                mute_seconds=persistent_result.get("mute_seconds"),
+                            )
+                        elif not persistent_result.get("allowed", True):
+                            rejected = GuardDecision(
+                                False, "rate_limit",
+                                float(persistent_result.get("retry_after") or self.window_seconds),
+                                category=category, chat_id=chat_id,
+                                limit_count=persistent_result.get("count_60s"),
+                                limit_value=limit,
+                            )
+                        else:
+                            limit_warning = bool(persistent_result.get("warning"))
+                            limit_count = persistent_result.get("count_60s")
+                            limit_value = limit
+
+                    target = state.requests.setdefault(category, deque())
+                    if (
+                        rejected is None
+                        and user_id not in self._exempt_user_ids
+                        and len(target) >= limit
+                    ):
+                        retry_after = max(
+                            0.0, self.window_seconds - (now - target[0][1])
+                        )
+                        rejected = GuardDecision(
+                            False, "rate_limit", retry_after,
+                            category=category, chat_id=chat_id,
+                        )
+                    elif rejected is None:
+                        next_count = len(target) + 1
+                        if persistent_result is None:
+                            limit_warning = next_count == self._warning_thresholds.get(
+                                category, (limit + 1) // 2
+                            )
+                            limit_count = next_count
+                        limit_value = limit
+                        target.append(request_entry)
+                        state.last_seen_at = now
 
             if rejected is not None:
                 return self._notify_rejection(user_id, rejected, None)

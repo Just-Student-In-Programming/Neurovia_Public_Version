@@ -42,6 +42,8 @@ CONTROL_COMMANDS = tuple(
 
 @dataclass(frozen=True)
 class ControlSettings:
+    """Settings required by the standalone Telegram process controller."""
+
     token: str
     admin_chat_id: int
     admin_ids: frozenset[int]
@@ -214,6 +216,7 @@ class ControlManager:
         )
 
     def request_wipe(self, message) -> None:
+        """Start the owner's time-limited confirmation flow for emergency data cleanup."""
         if not self._is_owner(message):
             self.bot.reply_to(message, "Нет доступа.")
             return
@@ -247,6 +250,7 @@ class ControlManager:
         )
 
     def confirm_wipe(self, message) -> None:
+        """Validate the owner's confirmation token and start the emergency cleanup."""
         if not self._is_owner(message):
             self.bot.reply_to(message, "Нет доступа.")
             return
@@ -1015,6 +1019,7 @@ class ControlManager:
         return "❌ Не удалось перезапустить Neurovia: старый процесс не остановился. Новый экземпляр не запускался."
 
     def handle_callback(self, call):
+        """Authorize and dispatch controller inline-button actions."""
         if not self._is_authorized(call):
             self.bot.answer_callback_query(call.id, "⛔ Недостаточно прав.", show_alert=True)
             return
@@ -1274,6 +1279,7 @@ class ControlManager:
         )
 
     def handle_command(self, message) -> None:
+        """Authorize and dispatch the supported controller bot commands."""
         if not self._is_authorized(message):
             return
         if self._wipe_in_progress:

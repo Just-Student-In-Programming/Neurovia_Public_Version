@@ -662,3 +662,240 @@ def test_history_assistant_messages_are_normalized_before_model_context(monkeypa
     )
     assert "• **Алиса** — Балл: 10" in context
     assert "|---|" not in context
+
+
+
+def test_bare_music_lookup_uses_last_user_transcription_without_groq(monkeypatch):
+    class History:
+        def get(self, _chat_id):
+            return [
+                {"role": "user", "content": "Хусуку, ей было сорок. Нау, нау. Я удалю доту, чтобы не видеть сафар.", "author_id": 77},
+                {"role": "assistant", "content": "Не смог распознать песню.", "author_id": 77},
+            ]
+
+    groq_calls = []
+    monkeypatch.setattr(
+        "services.ai_service.chat_completion",
+        lambda *_args, **_kwargs: groq_calls.append(True),
+    )
+    service = AIService(client=object(), history_repository=History())
+
+    result = service.generate("Что за песня?", chat_id=-100123, actor_id=77)
+
+    assert result.action == "music_search"
+    assert result.query.startswith("Хусуку, ей было сорок.")
+    assert groq_calls == []
+
+
+def test_bare_music_lookup_uses_explicit_reply_text_before_history(monkeypatch):
+    class History:
+        def get(self, _chat_id):
+            return [
+                {"role": "user", "content": "Предыдущая длинная реплика про погоду", "author_id": 77},
+                {"role": "assistant", "content": "Ответ про погоду", "author_id": 77},
+            ]
+
+    service = AIService(client=object(), history_repository=History())
+    result = service.generate(
+        "Что за песня?",
+        chat_id=-100123,
+        actor_id=77,
+        routing_context="Somebody that I used to know Gotye",
+    )
+
+    assert result.action == "music_search"
+    assert result.query == "Somebody that I used to know Gotye"
+
+
+def test_bare_music_lookup_without_usable_context_returns_prompt_without_groq(monkeypatch):
+    class History:
+        def get(self, _chat_id):
+            return [
+                {"role": "user", "content": "Привет", "author_id": 77},
+                {"role": "assistant", "content": "Привет!", "author_id": 77},
+            ]
+
+    groq_calls = []
+    monkeypatch.setattr(
+        "services.ai_service.chat_completion",
+        lambda *_args, **_kwargs: groq_calls.append(True),
+    )
+    service = AIService(client=object(), history_repository=History())
+
+    result = service.generate("Что за песня?", chat_id=123, actor_id=77)
+
+    assert result.action == "reply"
+    assert "Пришли строчку" in result.text
+    assert groq_calls == []
+
+
+def test_bare_music_lookup_does_not_read_another_group_members_history(monkeypatch):
+    class History:
+        def get(self, _chat_id):
+            return [
+                {"role": "user", "content": "Длинная строка из чужой песни для поиска", "author_id": 111},
+                {"role": "assistant", "content": "Ответ", "author_id": 111},
+                {"role": "user", "content": "Привет", "author_id": 222},
+                {"role": "assistant", "content": "Привет!", "author_id": 222},
+            ]
+
+    service = AIService(client=object(), history_repository=History())
+    result = service.generate("Что за песня?", chat_id=-100123, actor_id=222)
+
+    assert result.action == "reply"
+    assert "Пришли строчку" in result.text
+
+
+
+def test_explicit_reply_context_takes_precedence_over_stale_last_song():
+    class History:
+        def get(self, _chat_id):
+            return []
+
+    service = AIService(client=object(), history_repository=History())
+    service.remember_song(
+        -100123,
+        {"artist": "Old Artist", "title": "Old Track"},
+        actor_id=77,
+    )
+
+    result = service.generate(
+        "Что за песня?",
+        chat_id=-100123,
+        actor_id=77,
+        routing_context="A long lyric fragment from the replied-to message",
+    )
+
+    assert result.action == "music_search"
+    assert result.query == "A long lyric fragment from the replied-to message"
+
+
+
+def test_voice_transcription_marker_is_only_added_to_groq_context(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class History:
+        def __init__(self):
+            self.exchanges = []
+
+        def get(self, _chat_id):
+            return []
+
+        def add_exchange(self, _chat_id, user_text, assistant_text, **_metadata):
+            self.exchanges.append((user_text, assistant_text))
+
+    def completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Обычный ответ"))]
+        )
+
+    monkeypatch.setattr("services.ai_service.chat_completion", completion)
+    history = History()
+    source = "Я трахал суку, ей было сорок, науууу, наууууу."
+    result = AIService(client=object(), history_repository=history).generate(
+        source,
+        chat_id=123,
+        actor_id=123,
+        request_type="voice",
+    )
+
+    current_message = [
+        item for item in captured["messages"] if item["role"] == "user"
+    ][-1]["content"]
+    assert result.text == "Обычный ответ"
+    assert current_message.startswith(
+        "[Голосовое сообщение — автоматическая расшифровка Whisper;"
+    )
+    assert source in current_message
+    assert history.exchanges == [(source, "Обычный ответ")]
+
+
+def test_voice_safety_refusal_is_localized_and_transcription_remains_searchable(monkeypatch):
+    from types import SimpleNamespace
+
+    class History:
+        def __init__(self):
+            self.messages = []
+
+        def get(self, _chat_id):
+            return list(self.messages)
+
+        def add_exchange(self, _chat_id, user_text, assistant_text, **metadata):
+            self.messages.extend([
+                {"role": "user", "content": user_text, "author_id": metadata.get("author_id")},
+                {"role": "assistant", "content": assistant_text, "author_id": metadata.get("author_id")},
+            ])
+
+    history = History()
+    calls = []
+
+    def completion(_client, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content="I’m sorry, but I can’t continue this conversation."
+                )
+            )]
+        )
+
+    monkeypatch.setattr("services.ai_service.chat_completion", completion)
+    service = AIService(client=object(), history_repository=history)
+    transcription = "Я трахал суку, ей было сорок, науууу, наууууу."
+
+    voice_result = service.generate(
+        transcription,
+        chat_id=123,
+        actor_id=123,
+        request_type="voice",
+    )
+
+    assert voice_result.action == "reply"
+    assert voice_result.text.startswith("Не смог обработать этот фрагмент")
+    assert history.messages[0]["content"] == transcription
+    assert history.messages[1]["content"] == voice_result.text
+
+    lookup_result = service.generate(
+        "Что за песня?",
+        chat_id=123,
+        actor_id=123,
+    )
+
+    assert lookup_result.action == "music_search"
+    assert lookup_result.query == transcription
+    assert len(calls) == 1
+
+
+def test_text_safety_refusal_is_replaced_with_russian_fallback(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "services.ai_service.chat_completion",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content="I'm sorry, but I cannot help with that request."
+                )
+            )]
+        ),
+    )
+
+    class History:
+        def get(self, _chat_id):
+            return []
+
+        def add_exchange(self, *_args, **_kwargs):
+            pass
+
+    result = AIService(client=object(), history_repository=History()).generate(
+        "Обычный текст",
+        chat_id=123,
+    )
+
+    assert result.text == (
+        "Не могу ответить на этот запрос в таком виде. "
+        "Переформулируй или уточни задачу."
+    )

@@ -14,7 +14,12 @@ class FakeConnection:
 
     def recv(self):
         if self.sent and self.sent[-1].get("action") == "maintenance":
-            return {"type": "maintenance_ack", "enabled": self.sent[-1]["enabled"], "success": True}
+            return {
+                "type": "maintenance_ack",
+                "request_id": self.sent[-1]["request_id"],
+                "enabled": self.sent[-1]["enabled"],
+                "success": True,
+            }
         return {"type": "ready", "pid": self.child_pid}
 
     def poll(self, timeout=0):
@@ -362,7 +367,9 @@ def test_maintenance_mode_keeps_process_running_and_uses_authenticated_ipc(tmp_p
     assert supervisor._connected.wait(1)
     assert supervisor.set_maintenance(True) is True
     assert supervisor.status()["maintenance"] is True
-    assert connection.sent[-1] == {"action": "maintenance", "enabled": True}
+    assert connection.sent[-1]["action"] == "maintenance"
+    assert connection.sent[-1]["enabled"] is True
+    assert connection.sent[-1]["request_id"]
     assert process.poll() is None
     assert supervisor.set_maintenance(False) is True
     assert supervisor.status()["maintenance"] is False
@@ -536,3 +543,60 @@ def test_closed_ipc_handle_value_error_does_not_escape_lifecycle_methods(tmp_pat
     # stop() treats a closed pipe as success only after a clean process exit.
     assert supervisor.stop(timeout=2) is True
     assert process.returncode == 0
+
+def test_maintenance_ignores_late_acknowledgement_from_previous_timeout(tmp_path):
+    class DelayedAckConnection(FakeConnection):
+        def __init__(self):
+            super().__init__()
+            self.allow_poll = False
+            self.acknowledgements = []
+            self.first_request_id = None
+
+        def send(self, value):
+            super().send(value)
+            if value.get("action") != "maintenance":
+                return
+            if self.first_request_id is None:
+                self.first_request_id = value["request_id"]
+                return
+            self.acknowledgements = [
+                {
+                    "type": "maintenance_ack",
+                    "request_id": self.first_request_id,
+                    "enabled": True,
+                    "success": True,
+                },
+                {
+                    "type": "maintenance_ack",
+                    "request_id": value["request_id"],
+                    "enabled": value["enabled"],
+                    "success": True,
+                },
+            ]
+
+        def poll(self, timeout=0):
+            return self.allow_poll
+
+        def recv(self):
+            if self.sent and self.sent[-1].get("action") == "maintenance":
+                return self.acknowledgements.pop(0)
+            return {"type": "ready", "pid": self.child_pid}
+
+    connection = DelayedAckConnection()
+    supervisor, process, listener, _default_connection, popen = make_supervisor(
+        tmp_path, listener=FakeListener(connection)
+    )
+    assert supervisor.start() is True
+    assert supervisor._connected.wait(1)
+
+    assert supervisor.set_maintenance(True) is False
+    assert connection.sent[-1]["request_id"] == connection.first_request_id
+
+    connection.allow_poll = True
+    assert supervisor.set_maintenance(False) is True
+    assert supervisor.status()["maintenance"] is False
+    assert connection.sent[-1]["enabled"] is False
+    assert connection.sent[-1]["request_id"] != connection.first_request_id
+
+    assert supervisor.stop(timeout=2) is True
+

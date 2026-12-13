@@ -263,6 +263,46 @@ def test_group_reset_cancels_only_requesting_users_top10_state():
 
 
 
+def test_joke_prompt_bounds_each_recent_assistant_message(monkeypatch):
+    import handlers.user_handlers as module
+    from handlers.keyboards import JOKE_BUTTON
+
+    bot = FakeBot()
+    long_text = "A" * 500
+    history = Mock()
+    history.get.return_value = [
+        {"role": "assistant", "content": long_text},
+        {"role": "user", "content": "ignore this"},
+        {"role": "assistant", "content": long_text},
+        {"role": "assistant", "content": long_text},
+        {"role": "assistant", "content": None},
+    ]
+    ai_service = SimpleNamespace(history=history)
+    process_ai_message = Mock()
+    monkeypatch.setattr(module, "process_ai_message", process_ai_message)
+
+    register_user_handlers(
+        bot=bot,
+        ai_service=ai_service,
+        user_repository=Mock(),
+        music_pending=ModeManager(),
+    )
+    joke_handler = next(
+        function for _options, function in bot.handlers
+        if function.__name__ == "joke_button"
+    )
+    joke_handler(SimpleNamespace(
+        chat=SimpleNamespace(id=-100123),
+        from_user=SimpleNamespace(id=111, first_name="Alice", username="alice"),
+        text=JOKE_BUTTON,
+    ))
+
+    prompt = process_ai_message.call_args.args[3]
+    assert prompt.count("A" * 200) == 3
+    assert "A" * 201 not in prompt
+    assert "ignore this" not in prompt
+
+
 def test_help_and_joke_buttons_clear_only_requesting_users_mode(monkeypatch):
     import handlers.user_handlers as module
     from handlers.keyboards import HELP_BUTTON, JOKE_BUTTON

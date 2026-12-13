@@ -1280,11 +1280,19 @@ class MusicService:
                             query=f"{song['artist']} {song['title']}",
                         )
                     )
+                final_results = vk_results[:max_results]
+                if cache is not None:
+                    cache.set_search(
+                        "candidates",
+                        cache_query,
+                        max_results,
+                        final_results,
+                    )
                 logger.info(
                     "[MUSIC][CANDIDATES][VK_FALLBACK_SUCCESS] results=%s",
-                    len(vk_results),
+                    len(final_results),
                 )
-                return vk_results[:max_results]
+                return final_results
 
         logger.warning(
             "[MUSIC][CANDIDATES][%s] verified_songs=%s timed_out=%s",
@@ -1412,6 +1420,10 @@ class MusicService:
                 )
             return None
 
+        output_base = Path(output_path)
+        mp3_path = Path(output_path + ".mp3")
+        download_succeeded = False
+
         try:
             if cancel_event is not None and cancel_event.is_set():
                 logger.info(
@@ -1430,8 +1442,6 @@ class MusicService:
                     attempt_label,
                 )
                 return None
-
-            mp3_path = Path(output_path + ".mp3")
 
             if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
                 log_download_failure("output_missing")
@@ -1454,6 +1464,7 @@ class MusicService:
                 mp3_path.stat().st_size,
             )
             logger.info("Музыка успешно скачана. size_bytes=%s", mp3_path.stat().st_size)
+            download_succeeded = True
             return output_path
 
         except yt_dlp.utils.DownloadCancelled:
@@ -1512,6 +1523,30 @@ class MusicService:
                 )
             return None
         finally:
+            # yt-dlp may leave source media and partial downloads when a
+            # postprocessor is cancelled or fails. Keep only the validated MP3
+            # returned to the caller; remove every other artifact for this job.
+            try:
+                for artifact in output_base.parent.glob(f"{output_base.name}*"):
+                    if download_succeeded and artifact == mp3_path:
+                        continue
+                    if artifact.is_file() or artifact.is_symlink():
+                        try:
+                            artifact.unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.warning(
+                                "[MUSIC][DOWNLOAD][CLEANUP_FAILED] attempt=%s "
+                                "artifact=%s error=%s",
+                                attempt_label,
+                                artifact.name,
+                                type(exc).__name__,
+                            )
+            except OSError as exc:
+                logger.warning(
+                    "[MUSIC][DOWNLOAD][CLEANUP_FAILED] attempt=%s error=%s",
+                    attempt_label,
+                    type(exc).__name__,
+                )
             self._download_semaphore.release()
 
     async def _recognize_shazam_async(

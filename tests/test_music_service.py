@@ -794,6 +794,75 @@ def test_download_rejects_unsupported_url_before_network_access(tmp_path):
         service.shutdown()
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [yt_dlp.utils.DownloadCancelled, yt_dlp.utils.DownloadError],
+)
+def test_download_cleans_partial_files_after_failure(tmp_path, failure):
+    import threading
+
+    service = MusicService()
+    cancel_event = threading.Event()
+    output_path = tmp_path / "track"
+    source_path = tmp_path / "track.webm"
+    partial_path = tmp_path / "track.part"
+
+    def fail_after_creating_artifacts(_urls):
+        source_path.write_bytes(b"source audio")
+        partial_path.write_bytes(b"partial audio")
+        if failure is yt_dlp.utils.DownloadCancelled:
+            cancel_event.set()
+            hook = mocked_ydl.call_args.args[0]["postprocessor_hooks"][0]
+            hook({"status": "finished"})
+        raise failure("simulated post-download failure")
+
+    try:
+        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+            instance = mocked_ydl.return_value.__enter__.return_value
+            instance.download.side_effect = fail_after_creating_artifacts
+            result = service.download(
+                "https://www.youtube.com/watch?v=example",
+                output_path,
+                cancel_event=cancel_event,
+            )
+    finally:
+        service.shutdown()
+
+    assert result is None
+    assert not source_path.exists()
+    assert not partial_path.exists()
+    assert not (tmp_path / "track.mp3").exists()
+
+
+def test_download_keeps_only_final_mp3_after_success(tmp_path):
+    service = MusicService()
+    output_path = tmp_path / "track"
+    source_path = tmp_path / "track.webm"
+    partial_path = tmp_path / "track.part"
+    mp3_path = tmp_path / "track.mp3"
+
+    def create_download_artifacts(_urls):
+        source_path.write_bytes(b"source audio")
+        partial_path.write_bytes(b"partial audio")
+        mp3_path.write_bytes(b"converted audio")
+
+    try:
+        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+            instance = mocked_ydl.return_value.__enter__.return_value
+            instance.download.side_effect = create_download_artifacts
+            result = service.download(
+                "https://www.youtube.com/watch?v=example",
+                output_path,
+            )
+    finally:
+        service.shutdown()
+
+    assert result == str(output_path)
+    assert mp3_path.read_bytes() == b"converted audio"
+    assert not source_path.exists()
+    assert not partial_path.exists()
+
+
 def test_download_rejects_oversized_converted_audio(tmp_path, monkeypatch):
     from pathlib import Path
     import config
@@ -1121,6 +1190,50 @@ def test_variant_filter_uses_word_boundaries_and_requested_variant():
         results,
         "Artist Song instrumental",
     ) == results
+
+
+def test_vk_candidate_fallback_is_saved_in_search_cache():
+    from unittest.mock import Mock
+
+    class SearchCache:
+        def __init__(self):
+            self.entries = {}
+
+        def get_search(self, provider, query, max_results):
+            return self.entries.get((provider, query, max_results))
+
+        def set_search(self, provider, query, max_results, results):
+            self.entries[(provider, query, max_results)] = results
+
+        def close(self):
+            pass
+
+    service = MusicService()
+    cache = SearchCache()
+    service._music_cache = cache
+    service._search_youtube = Mock(return_value=[])
+    service._search_soundcloud = Mock(return_value=[])
+    vk_results = [{
+        "title": "Song",
+        "artist": "Artist",
+        "url": "https://vk.com/wall-123_456",
+        "source": "VK",
+    }]
+    vk_search = Mock(return_value=vk_results)
+    service._vk_public_service.search_track = vk_search
+
+    try:
+        candidates = [{"artist": "Artist", "title": "Song"}]
+        result = service.search_candidates(candidates, max_results=3)
+        cached_result = service.search_candidates(candidates, max_results=3)
+    finally:
+        service.shutdown()
+
+    assert result == vk_results
+    assert cached_result == result
+    vk_search.assert_called_once()
+    service._search_youtube.assert_called_once()
+    service._search_soundcloud.assert_called_once()
 
 
 def test_candidate_search_passes_cancellation_to_vk_fallback():

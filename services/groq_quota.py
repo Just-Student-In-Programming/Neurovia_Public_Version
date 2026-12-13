@@ -54,6 +54,7 @@ class GroqQuotaManager:
         cls,
         database_path: str | Path | None = None,
     ) -> "GroqQuotaManager":
+        """Build a quota manager using the active application configuration."""
         import config
 
         if database_path is None:
@@ -118,9 +119,11 @@ class GroqQuotaManager:
         )
 
     def claim_alert(self, alert_key: str, now: float, cooldown_seconds: float) -> bool:
+        """Atomically claim an alert key for the requested cooldown window."""
         return self.store.claim_alert(alert_key, now, cooldown_seconds)
 
     def release_alert(self, alert_key: str, claimed_at: float) -> None:
+        """Release a previously claimed alert key after failed delivery."""
         self.store.release_alert(alert_key, claimed_at)
 
     @staticmethod
@@ -191,6 +194,10 @@ class GroqQuotaManager:
         # Keep the estimate reserved: a transport failure can happen after the
         # provider accepted the request, so releasing it could oversubscribe.
         self.store.finalize(reservation_id, status="unknown")
+
+    def release_reservation(self, reservation_id: str) -> None:
+        """Release quota when dispatch or provider validation proves no inference occurred."""
+        self.store.release_reservation(reservation_id)
 
     def observe_headers(
         self,

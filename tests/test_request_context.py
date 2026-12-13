@@ -356,6 +356,37 @@ def test_deferred_actions_are_discarded_after_handler_marks_request_rejected():
 
 
 
+def test_rejected_handler_keeps_only_deferred_actions_marked_for_preservation():
+    from core.request_context import defer_until_after_handler
+
+    class FakeBot:
+        def message_handler(self, **kwargs):
+            def decorator(callback):
+                self.registered_callback = callback
+                return callback
+            return decorator
+
+    bot = FakeBot()
+    wrap_bot_handler_registration(bot)
+    delivered = []
+    set_update_admission_handler(lambda _update: True)
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            defer_until_after_handler(
+                lambda: delivered.append("overall"),
+                preserve_on_rejection=True,
+            )
+            defer_until_after_handler(lambda: delivered.append("category"))
+            mark_request_rejected()
+
+        bot.registered_callback(make_message())
+    finally:
+        set_update_admission_handler(None)
+
+    assert delivered == ["overall"]
+
+
 def test_command_for_another_bot_is_rejected_before_admission(monkeypatch):
     import core.request_context as request_context_module
 

@@ -104,6 +104,11 @@ def register_message_handlers(
         ):
             return
 
+        reply_message = getattr(message, "reply_to_message", None)
+        routing_context = (
+            getattr(reply_message, "text", None)
+            or getattr(reply_message, "caption", None)
+        )
         process_ai_message(
             bot,
             ai_service,
@@ -114,4 +119,5 @@ def register_message_handlers(
             actor_id=actor_id,
             actor_name=actor_name,
             on_admitted=log_accepted,
+            routing_context=routing_context,
         )

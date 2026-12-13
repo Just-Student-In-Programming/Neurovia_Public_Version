@@ -249,7 +249,12 @@ class LyricsService:
                 lines.append(cleaned)
         return "\n".join(lines)
 
-    def _parse_song_query(self, query: str) -> dict[str, str | None]:
+    def _parse_song_query(
+        self,
+        query: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, str | None]:
         """Разделяет название, исполнителя и фрагмент текста, указанные пользователем."""
         fallback = {
             "track_name": None,
@@ -295,6 +300,8 @@ class LyricsService:
 
         if not raw:
             return fallback
+        if cancel_event is not None and cancel_event.is_set():
+            return fallback_terms()
 
         # Пробелы вокруг дефиса или тире однозначно задают
         # разделитель «исполнитель — название»; не расходуем запрос Groq на дополнительное определение.
@@ -304,10 +311,13 @@ class LyricsService:
 
         if not self.client:
             return fallback_terms()
+        if cancel_event is not None and cancel_event.is_set():
+            return fallback_terms()
 
         try:
             response = chat_completion(
                 self.client,
+                usage_type="music_classifier",
                 model=config.GROQ_CLASSIFIER_MODEL,
                 messages=[
                     {
@@ -412,7 +422,7 @@ class LyricsService:
                 headers={
                     "User-Agent": (
                         "Neurovia/1.0 "
-                        "(https://github.com/Just-Student-In-Programming/Neurovia)"
+                        "(https://github.com/whtfly/Neurovia)"
                     )
                 },
                 timeout=(3.0, 8.0),
@@ -476,7 +486,11 @@ class LyricsService:
         if cancel_event is not None and cancel_event.is_set():
             return None
 
-        terms = self._parse_song_query(query)
+        terms = (
+            self._parse_song_query(query, cancel_event=cancel_event)
+            if cancel_event is not None
+            else self._parse_song_query(query)
+        )
         track_name = terms.get("track_name")
         artist_name = terms.get("artist_name")
         lyric_fragment = terms.get("lyric_fragment")
@@ -1325,7 +1339,7 @@ class LyricsService:
                 headers={
                     "User-Agent": (
                         "Neurovia/1.0 "
-                        "(https://github.com/Just-Student-In-Programming/Neurovia)"
+                        "(https://github.com/whtfly/Neurovia)"
                     )
                 },
                 timeout=(3.0, 8.0),
@@ -1455,7 +1469,9 @@ class LyricsService:
             return [fallback]
 
         try:
-            response = chat_completion(self.client,
+            response = chat_completion(
+                self.client,
+                usage_type="music_classifier",
                 model=config.GROQ_CLASSIFIER_MODEL,
                 messages=[
                     {
@@ -1797,6 +1813,22 @@ class LyricsService:
                         "Genius candidate rejected: lyrics unavailable (%s — %s).",
                         candidate["artist"],
                         candidate["title"],
+                    )
+                    continue
+
+                candidate_label = (
+                    f"{candidate.get('artist', '')} {candidate.get('title', '')}"
+                )
+                if len(lyrics) > 18000 or re.search(
+                    r"(?:новинки|трек[\s-]?лист|track[\s-]?list|"
+                    r"релизы\s+недели|weekly\s+releases|compilation)",
+                    candidate_label,
+                    flags=re.IGNORECASE,
+                ):
+                    logger.debug(
+                        "Genius candidate rejected: compilation/tracklist (%s — %s).",
+                        candidate.get("artist", ""),
+                        candidate.get("title", ""),
                     )
                     continue
 

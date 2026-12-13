@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import time
 import unicodedata
 from html.parser import HTMLParser
 
@@ -13,7 +14,41 @@ logger = logging.getLogger("telegram.out")
 user_logger = logging.getLogger("neurovia.user")
 
 MAX_MESSAGE_LENGTH = 4096
+TELEGRAM_429_MAX_RETRIES = 3
+TELEGRAM_CHUNK_DELAY_SECONDS = 0.15
 DELIVERY_FALLBACK = "Не получилось отправить ответ. Попробуй попросить меня повторить."
+
+
+def _telegram_retry_after(exc: Exception) -> float | None:
+    """Extract Telegram's retry_after value from a 429 API response."""
+    if getattr(exc, "error_code", None) != 429:
+        return None
+    result = getattr(exc, "result_json", None)
+    parameters = result.get("parameters") if isinstance(result, dict) else None
+    retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+    try:
+        delay = float(retry_after)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.1, delay)
+
+
+def _send_with_rate_limit_retry(send, *args, **kwargs):
+    """Retry only Telegram 429 responses; never replay ambiguous transport failures."""
+    for attempt in range(TELEGRAM_429_MAX_RETRIES + 1):
+        try:
+            return send(*args, **kwargs)
+        except Exception as exc:
+            retry_after = _telegram_retry_after(exc)
+            if retry_after is None or attempt >= TELEGRAM_429_MAX_RETRIES:
+                raise
+            logger.warning(
+                "telegram.delivery.rate_limited | retry=%s/%s retry_after=%.1f",
+                attempt + 1,
+                TELEGRAM_429_MAX_RETRIES,
+                retry_after,
+            )
+            time.sleep(retry_after)
 
 
 class TelegramDeliveryError(RuntimeError):
@@ -321,7 +356,9 @@ def install_message_safety(bot) -> None:
             if len(chunks) > 1 and entities:
                 raise ValueError("Telegram entities cannot be reused across split messages")
             if len(chunks) == 1:
-                return original_send(chat_id, chunks[0], *args, **kwargs)
+                return _send_with_rate_limit_retry(
+                    original_send, chat_id, chunks[0], *args, **kwargs
+                )
 
             first_message = None
             for index, chunk in enumerate(chunks):
@@ -330,9 +367,12 @@ def install_message_safety(bot) -> None:
                 if not is_last:
                     chunk_kwargs["reply_markup"] = None
                 if index:
+                    time.sleep(TELEGRAM_CHUNK_DELAY_SECONDS)
                     chunk_kwargs.pop("reply_parameters", None)
                     chunk_kwargs.pop("reply_to_message_id", None)
-                sent = original_send(chat_id, chunk, *args, **chunk_kwargs)
+                sent = _send_with_rate_limit_retry(
+                    original_send, chat_id, chunk, *args, **chunk_kwargs
+                )
                 if first_message is None:
                     first_message = sent
             return first_message

@@ -999,3 +999,26 @@ def test_photo_request_is_counted_once_across_media_and_ai_handlers(monkeypatch)
     assert process_ai.call_count == 1
     assert process_ai.call_args.kwargs["guard_checked"] is True
     assert process_ai.call_args.kwargs["guard_decision"].allowed is True
+
+
+
+def test_voice_reply_to_text_passes_reply_context_without_redownloading_reply(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    music_service = MagicMock()
+    music_service.recognize.return_value = None
+    process_ai = MagicMock()
+    monkeypatch.setattr(media_handlers, "process_ai_message", process_ai)
+    monkeypatch.setattr(media_handlers, "_download_file_bytes", lambda *_args, **_kwargs: b"voice")
+    monkeypatch.setattr(media_handlers, "audio_transcription", lambda *_args, **_kwargs: "Что за песня?")
+    message = make_voice_message()
+    message.reply_to_message = SimpleNamespace(
+        text="A long lyric fragment from the song",
+        caption=None,
+    )
+    register(bot, music_service=music_service)
+
+    bot.handlers["voice"](message)
+
+    assert process_ai.call_args.kwargs["routing_context"] == "A long lyric fragment from the song"
+    assert list(tmp_path.iterdir()) == []

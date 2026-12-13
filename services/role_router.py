@@ -71,11 +71,22 @@ class RoleRouter:
     )
 
     _MUSIC_LOOKUP = re.compile(
-        r"\b(что (?:это )?за (?:песня|трек|композици\w*)|"
+        r"\b(что (?:это )?за (?:песня|трек|композици\w*|музык\w*)|"
         r"(?:угадай|определи|узнай|найди) (?:мне )?"
         r"(?:эту )?(?:песн\w*|трек\w*|композици\w*)|"
+        r"что (?:сейчас )?играет|как называется (?:эта )?(?:песня|трек)|"
         r"кто по[её]т|название (?:песни|трека)|"
         r"найди по словам|по строчк\w* из песн\w*)\b",
+        re.I,
+    )
+    _BARE_MUSIC_LOOKUP = re.compile(
+        r"^(?:"
+        r"что\s+(?:это\s+)?за\s+(?:песн\w*|трек\w*|композици\w*|музык\w*)|"
+        r"что\s+(?:сейчас\s+)?играет|"
+        r"кто\s+(?:это\s+)?по[её]т|"
+        r"(?:угадай|определи|узнай)\s+(?:мне\s+)?(?:эту\s+)?(?:песн\w*|трек\w*|композици\w*)|"
+        r"(?:название|как\s+называется)\s+(?:этой\s+)?(?:песн\w*|трек\w*)"
+        r")$",
         re.I,
     )
     _MUSIC_ACTION = re.compile(
@@ -104,6 +115,13 @@ class RoleRouter:
         r"что (?:это )?за (?:песня|трек)|кто по[её]т|название трека|найди песню)\b",
         re.I,
     )
+
+    @classmethod
+    def is_bare_music_lookup(cls, text: str) -> bool:
+        """Return True only for a short identification question without a clue."""
+        normalized = re.sub(r"\s+", " ", (text or "").strip().casefold())
+        normalized = re.sub(r"[?!.,;:…]+$", "", normalized).replace("ё", "е")
+        return bool(cls._BARE_MUSIC_LOOKUP.fullmatch(normalized))
 
     @classmethod
     def is_music_lookup_request(cls, text: str) -> bool:

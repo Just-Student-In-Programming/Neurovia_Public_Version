@@ -89,6 +89,11 @@ def build_ai_diagnostics_lines(snapshot: dict | None, *, now: datetime | None = 
 
     tokens_today = _count(today.get("tokens", 0)) or "0"
     lines = [f"Токены за сегодня: <code>{tokens_today}</code>"]
+    if data.get("user_stats_exclude_admins") is True:
+        lines.append(
+            "Общий расход включает администраторов; "
+            "пользовательская разбивка исключает их."
+        )
     usage_types = data.get("usage_types_today", {})
     if isinstance(usage_types, dict) and usage_types:
         labels = {

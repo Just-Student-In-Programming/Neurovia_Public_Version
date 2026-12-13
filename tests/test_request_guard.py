@@ -1,3 +1,4 @@
+import json
 import threading
 import unittest
 from unittest.mock import patch
@@ -588,6 +589,90 @@ def test_persistent_category_budget_survives_guard_restart_and_escalates(tmp_pat
     assert eleventh.reason == "moderation_mute"
     assert eleventh.mute_seconds == 300
     assert eleventh.escalated is True
+
+
+def test_moderation_repository_forwards_activity_reclassification(tmp_path):
+    from storage.moderation_repository import ModerationRepository
+
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        request_limits={"text": 10, "music": 10},
+        activity_recorder=repository.record_activity,
+        activity_reclassifier=repository.reclassify_activity,
+    )
+
+    admitted = guard.try_acquire(654320, category="text", reserve_concurrency=False)
+    moved = guard.reclassify_request(
+        654320, admitted.request_id, category="music"
+    )
+
+    assert admitted.allowed and moved.allowed
+    summary = repository.get_user_summary(654320)
+    assert summary["activity_24h"]["text"] == 0
+    assert summary["activity_24h"]["music"] == 1
+
+
+def test_reclassify_request_moves_persistent_activity_to_target_category(tmp_path):
+    from storage.sqlite_moderation_store import SQLiteModerationStore
+
+    store = SQLiteModerationStore(tmp_path / "moderation.sqlite3")
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        request_limits={"text": 10, "music": 10},
+        activity_recorder=store.record_activity,
+        activity_reclassifier=store.reclassify_activity,
+    )
+
+    admitted = guard.try_acquire(654321, category="text", reserve_concurrency=False)
+    moved = guard.reclassify_request(
+        654321, admitted.request_id, category="music"
+    )
+
+    assert admitted.allowed and moved.allowed
+    with store._connection() as connection:
+        rows = {
+            row["action"]: json.loads(row["timestamps"])
+            for row in connection.execute(
+                "SELECT action, timestamps FROM moderation_activity WHERE user_id = ?",
+                (654321,),
+            )
+        }
+    assert rows["text"] == []
+    assert len(rows["music"]) == 1
+
+
+def test_reclassify_request_enforces_persistent_target_category_mute(tmp_path):
+    from storage.sqlite_moderation_store import SQLiteModerationStore
+
+    store = SQLiteModerationStore(tmp_path / "moderation.sqlite3")
+    store.record_activity(654322, action="music", limit=1, enforce_mute=True)
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        request_limits={"text": 10, "music": 1},
+        activity_recorder=store.record_activity,
+        activity_reclassifier=store.reclassify_activity,
+    )
+
+    admitted = guard.try_acquire(654322, category="text", reserve_concurrency=False)
+    moved = guard.reclassify_request(
+        654322, admitted.request_id, category="music"
+    )
+
+    assert admitted.allowed
+    assert moved.allowed is False
+    assert moved.reason == "moderation_mute"
+    assert moved.category == "music"
+    with store._connection() as connection:
+        rows = {
+            row["action"]: json.loads(row["timestamps"])
+            for row in connection.execute(
+                "SELECT action, timestamps FROM moderation_activity WHERE user_id = ?",
+                (654322,),
+            )
+        }
+    assert rows["text"] == []
+    assert len(rows["music"]) == 2
 
 
 def test_slow_persistent_activity_write_does_not_block_other_users():

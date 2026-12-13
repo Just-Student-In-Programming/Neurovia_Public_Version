@@ -234,6 +234,91 @@ def test_send_message_corrects_current_update_message_id_used_as_chat_id():
     assert bot.calls[0][0] == 2021352821
     assert bot.calls[0][1] == "Lyrics prompt"
 
+
+def test_split_messages_are_spaced_by_a_short_delay(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(telegram_delivery.time, "sleep", sleeps.append)
+    bot = FakeBot()
+    install_message_safety(bot)
+
+    bot.send_message(123, "x" * 8193)
+
+    assert len(bot.calls) == 3
+    assert sleeps == [telegram_delivery.TELEGRAM_CHUNK_DELAY_SECONDS] * 2
+
+
+def test_split_delivery_retries_429_on_a_later_chunk(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(telegram_delivery.time, "sleep", sleeps.append)
+
+    class RateLimitedSecondChunkBot(FakeBot):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def send_message(self, chat_id, text, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 2:
+                error = RuntimeError("Too Many Requests")
+                error.error_code = 429
+                error.result_json = {"parameters": {"retry_after": 2}}
+                raise error
+            return super().send_message(chat_id, text, *args, **kwargs)
+
+    bot = RateLimitedSecondChunkBot()
+    install_message_safety(bot)
+
+    bot.send_message(123, "x" * 8193)
+
+    assert bot.attempts == 4
+    assert len(bot.calls) == 3
+    assert [len(call[1]) for call in bot.calls] == [4096, 4096, 1]
+    assert all(call[1] != DELIVERY_FALLBACK for call in bot.calls)
+    assert sleeps == [0.15, 2.0, 0.15]
+
+
+def test_send_message_retries_telegram_429_using_retry_after(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(telegram_delivery.time, "sleep", sleeps.append)
+
+    class RateLimitedBot(FakeBot):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def send_message(self, chat_id, text, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts < 3:
+                error = RuntimeError("Too Many Requests")
+                error.error_code = 429
+                error.result_json = {"parameters": {"retry_after": 2}}
+                raise error
+            return super().send_message(chat_id, text, *args, **kwargs)
+
+    bot = RateLimitedBot()
+    install_message_safety(bot)
+
+    result = bot.send_message(123, "report chunk")
+
+    assert result.message_id == 1
+    assert bot.attempts == 3
+    assert sleeps == [2.0, 2.0]
+    assert len(bot.calls) == 1
+
+
+def test_send_message_does_not_retry_ambiguous_transport_errors(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(telegram_delivery.time, "sleep", sleeps.append)
+    bot = FakeBot(fail_send_at=1)
+    install_message_safety(bot)
+
+    result = bot.send_message(123, "message")
+
+    assert result._neurovia_delivery_failed is True
+    assert sleeps == []
+    assert len(bot.calls) == 2
+
+
 def test_safe_callback_acknowledgement_swallows_expired_query_only(caplog):
     caplog.set_level("DEBUG", logger="telegram.out")
 

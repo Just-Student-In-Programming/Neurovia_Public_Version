@@ -49,3 +49,41 @@ def test_original_songwriting_uses_singer_role():
 def test_non_music_continuation_keeps_its_specialist_route():
     assert RoleRouter.resolve("Продолжи объяснение по математике, пожалуйста") == "math_tutor"
     assert RoleRouter.resolve("Ну и что дальше по сюжету?") == "friend"
+
+
+
+def test_bare_music_lookup_recognizes_only_context_free_identification_questions():
+    for text in (
+        "Что за песня?",
+        "Что это за трек?!",
+        "Кто поёт",
+        "Кто поет?",
+        "Угадай песню",
+        "Название трека",
+        "Как называется песня?",
+        "Что за композиция",
+    ):
+        assert RoleRouter.is_bare_music_lookup(text), text
+
+    for text in (
+        "Что за песня: я удалю доту чтобы не видеть сафар",
+        "Найди песню по словам из припева",
+        "Угадай песню по этой строчке",
+        "Мне нравится эта песня",
+    ):
+        assert not RoleRouter.is_bare_music_lookup(text), text
+
+
+
+def test_every_bare_lookup_phrase_is_routed_to_music_downloader():
+    for text in (
+        "Что за песня?",
+        "Что это за трек?!",
+        "Кто поёт",
+        "Угадай песню",
+        "Название трека",
+        "Как называется песня?",
+        "Что за музыка?",
+        "Что сейчас играет?",
+    ):
+        assert RoleRouter.resolve(text) == "music_downloader", text

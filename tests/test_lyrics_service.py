@@ -2028,3 +2028,118 @@ def test_genius_candidate_keeps_medium_confidence_for_user_selection():
 
     assert len(verified) == 1
     assert 0.60 <= verified[0]["_match_score"] < 0.80
+
+
+
+def test_genius_verification_rejects_oversized_tracklist_lyrics():
+    class TracklistGenius:
+        def search_song(self, title, artist):
+            return SimpleNamespace(
+                lyrics=("MiMiMaMaMu Exile STOPBAN DILBLIN\n" * 1200)
+            )
+
+    candidate = {
+        "artist": "РЗТ",
+        "title": "РЗТ — Новинки — 234",
+        "url": "https://genius.com/example",
+    }
+    verified = LyricsService()._verify_lyric_candidates(
+        TracklistGenius(),
+        [candidate],
+        ["mimimamamu exile stopban dilblin"],
+    )
+
+    assert verified == []
+
+
+def test_genius_verification_rejects_compilation_metadata_even_with_short_lyrics():
+    class CompilationGenius:
+        def search_song(self, title, artist):
+            return SimpleNamespace(
+                lyrics="MiMiMaMaMu Exile STOPBAN DILBLIN"
+            )
+
+    candidate = {
+        "artist": "Various Artists",
+        "title": "Новинки недели",
+        "url": "https://genius.com/example",
+    }
+    verified = LyricsService()._verify_lyric_candidates(
+        CompilationGenius(),
+        [candidate],
+        ["mimimamamu exile stopban dilblin"],
+    )
+
+    assert verified == []
+
+
+def test_parse_song_query_records_music_classifier_usage(monkeypatch):
+    captured = {}
+
+    def fake_chat_completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content='{"track_name": "Song", "artist_name": "Artist", "lyric_fragment": null}'
+                )
+            )]
+        )
+
+    monkeypatch.setattr(lyrics_module, "chat_completion", fake_chat_completion)
+    service = LyricsService(client=object())
+
+    service._parse_song_query("помоги найти песню исполнителя")
+
+    assert captured["usage_type"] == "music_classifier"
+
+
+def test_extract_lyric_queries_records_music_classifier_usage(monkeypatch):
+    captured = {}
+
+    def fake_chat_completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content="узнаваемая строка песни")
+            )]
+        )
+
+    monkeypatch.setattr(lyrics_module, "chat_completion", fake_chat_completion)
+    service = LyricsService(client=object())
+
+    result = service._extract_lyric_queries(
+        "пожалуйста найди песню где я помню только эту длинную фразу"
+    )
+
+    assert result == ["узнаваемая строка песни"]
+    assert captured["usage_type"] == "music_classifier"
+
+
+def test_find_lyrics_record_skips_classifier_when_cancelled_before_dispatch(
+    monkeypatch,
+):
+    calls = 0
+
+    class CancelAfterParseStarts:
+        def is_set(self):
+            nonlocal calls
+            calls += 1
+            # find_lyrics_record and _parse_song_query have both started;
+            # cancellation wins immediately before the Groq request.
+            return calls >= 3
+
+    def unexpected_chat_completion(*_args, **_kwargs):
+        raise AssertionError("Cancelled lookup must not dispatch a Groq request.")
+
+    monkeypatch.setattr(lyrics_module, "chat_completion", unexpected_chat_completion)
+    monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", None)
+    service = LyricsService(client=object())
+
+    result = service.find_lyrics_record(
+        "помоги найти песню по этой длинной фразе",
+        cancel_event=CancelAfterParseStarts(),
+    )
+
+    assert result is None
+    assert calls >= 3

@@ -201,11 +201,13 @@ class MusicTaskQueue:
 
     @property
     def pending_count(self) -> int:
+        """Return the number of queued and dispatching tasks."""
         with self._condition:
             return len(self._queue) + len(self._dispatching)
 
     @property
     def active_count(self) -> int:
+        """Return the number of worker threads currently tracked."""
         with self._condition:
             return len(self._workers)
 

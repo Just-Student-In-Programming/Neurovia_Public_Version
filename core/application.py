@@ -29,6 +29,8 @@ MUSIC_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 210.0
 PENDING_UPDATE_MAX_AGE_SECONDS = 12 * 60 * 60
 PENDING_UPDATE_MAX_PAGES = 100
 PENDING_UPDATE_PAGE_SIZE = 100
+PENDING_ACTIVITY_REPORT_MAX_USERS = 100
+PENDING_ACTIVITY_REPORT_CHUNK_DELAY_SECONDS = 3.1
 PENDING_UPDATE_NOTIFICATION = (
     "🟢 Neurovia снова в сети!\n\n"
     "Сообщение, отправленное во время перерыва, не обрабатывалось. "
@@ -50,6 +52,7 @@ class Application:
         ai_service=None,
         sqlite_maintenance=None,
         is_user_blocked=None,
+        user_repository=None,
     ):
         self.bot = bot
         self.groq_client = groq_client
@@ -57,6 +60,7 @@ class Application:
         self.ai_service = ai_service
         self.sqlite_maintenance = sqlite_maintenance
         self.is_user_blocked = is_user_blocked
+        self.user_repository = user_repository
         self.cancel_music_search = cancel_music_search
         self.terminal_console = terminal_console
 
@@ -134,6 +138,237 @@ class Application:
             return False
         return not bot_username or target_username != bot_username.lower()
 
+
+    @staticmethod
+    def _pending_activity_event(
+        update,
+        cutoff_ts: float,
+        bot_username: str | None,
+    ) -> dict | None:
+        """Extracts a supported private/group user interaction from a pending update."""
+        callback = getattr(update, "callback_query", None)
+        if callback is not None:
+            message = getattr(callback, "message", None)
+            sender = getattr(callback, "from_user", None)
+            event_type = "callback"
+        else:
+            message = getattr(update, "message", None)
+            sender = getattr(message, "from_user", None)
+            event_type = "message"
+
+        if (
+            message is None
+            or sender is None
+            or getattr(sender, "is_bot", False)
+            or getattr(message, "sender_chat", None) is not None
+        ):
+            return None
+
+        service_fields = (
+            "new_chat_members",
+            "left_chat_member",
+            "new_chat_title",
+            "new_chat_photo",
+            "delete_chat_photo",
+            "group_chat_created",
+            "supergroup_chat_created",
+            "channel_chat_created",
+            "migrate_to_chat_id",
+            "migrate_from_chat_id",
+            "pinned_message",
+            "forum_topic_created",
+            "forum_topic_edited",
+            "forum_topic_closed",
+            "forum_topic_reopened",
+            "general_forum_topic_hidden",
+            "general_forum_topic_unhidden",
+            "video_chat_started",
+            "video_chat_ended",
+            "video_chat_scheduled",
+            "video_chat_participants_invited",
+        )
+        if event_type == "message" and any(
+            getattr(message, field, None) is not None
+            for field in service_fields
+        ):
+            return None
+
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        chat_type = getattr(chat, "type", None)
+        user_id = getattr(sender, "id", None)
+        event_date = getattr(message, "date", None)
+        if (
+            chat_id is None
+            or chat_id in config.SILENT_CHAT_IDS
+            or chat_type not in {"private", "group", "supergroup"}
+            or not isinstance(user_id, int)
+            or isinstance(user_id, bool)
+            or user_id <= 0
+            or not isinstance(event_date, (int, float))
+            or isinstance(event_date, bool)
+            or event_date < cutoff_ts
+        ):
+            return None
+
+        if event_type == "message" and Application._is_command_for_another_bot(
+            message, bot_username
+        ):
+            return None
+
+        return {
+            "user_id": str(user_id),
+            "event_type": event_type,
+            "chat_type": chat_type,
+            "sender": sender,
+        }
+
+    @staticmethod
+    def _pending_activity_user_label(user_data: dict) -> str:
+        """Formats a person's Telegram display name without storing message content."""
+        sender = user_data["sender"]
+        name = " ".join(
+            value
+            for value in (
+                getattr(sender, "first_name", None),
+                getattr(sender, "last_name", None),
+            )
+            if isinstance(value, str) and value.strip()
+        )
+        username = getattr(sender, "username", None)
+        if name and username:
+            return f"{name} (@{username})"
+        if name:
+            return name
+        if username:
+            return f"@{username}"
+        return f"Telegram ID {user_data['user_id']}"
+
+    def _send_pending_activity_report(
+        self,
+        activity: dict,
+        *,
+        queue_drained: bool,
+    ) -> None:
+        """Sends an aggregate-only startup report to the configured admin chat."""
+        if not activity["users"]:
+            return
+        if not config.ADMIN_CHAT_ID:
+            logger.warning(
+                "startup.pending_activity_report_skipped | "
+                "reason=admin_chat_not_configured"
+            )
+            return
+
+        registered = []
+        new_users = []
+        unknown = []
+        try:
+            registered_ids = (
+                set(self.user_repository.get_all())
+                if self.user_repository is not None
+                else set()
+            )
+        except Exception:
+            logger.exception("startup.pending_activity_registration_lookup_failed")
+            unknown.extend(activity["users"].values())
+        else:
+            for user_id, user_data in activity["users"].items():
+                (
+                    registered
+                    if user_id in registered_ids
+                    else new_users
+                ).append(user_data)
+
+        lines = [
+            "📊 Neurovia — активность во время простоя",
+            f"Уникальных людей: {len(activity['users'])}",
+            f"Новых (не зарегистрированы): {len(new_users)}",
+            f"Зарегистрированных: {len(registered)}",
+            f"Всего взаимодействий: {activity['total']}",
+            f"Сообщений и команд: {activity['messages']}",
+            f"Нажатий inline-кнопок: {activity['callbacks']}",
+        ]
+        if unknown:
+            lines.append(f"Статус регистрации не удалось определить: {len(unknown)}")
+        if not queue_drained:
+            lines.append(
+                "⚠️ Очередь Telegram обработана не полностью; статистика неполная."
+            )
+
+        remaining_user_slots = PENDING_ACTIVITY_REPORT_MAX_USERS
+        omitted_users = 0
+        for title, users in (
+            ("Новые пользователи", new_users),
+            ("Зарегистрированные пользователи", registered),
+            ("Не удалось определить регистрацию", unknown),
+        ):
+            if not users:
+                continue
+            visible_users = users[:remaining_user_slots]
+            omitted_users += len(users) - len(visible_users)
+            remaining_user_slots -= len(visible_users)
+            lines.append("")
+            lines.append(f"{title}:")
+            lines.append(f"Показано {len(visible_users)} из {len(users)}.")
+            for index, user_data in enumerate(visible_users, start=1):
+                chat_type_labels = {
+                    "private": "личный чат",
+                    "group": "группа",
+                    "supergroup": "супергруппа",
+                }
+                chat_labels = ", ".join(
+                    chat_type_labels[chat_type]
+                    for chat_type in sorted(user_data["chat_types"])
+                )
+                lines.append(
+                    f"{index}. {self._pending_activity_user_label(user_data)} "
+                    f"— {chat_labels}"
+                )
+
+        if omitted_users:
+            lines.extend(
+                [
+                    "",
+                    f"Остальные {omitted_users} пользователей не перечислены "
+                    f"(лимит: {PENDING_ACTIVITY_REPORT_MAX_USERS}).",
+                ]
+            )
+
+        chunks = []
+        current_lines = []
+        current_length = 0
+        for line in lines:
+            line_length = len(line) + 1
+            if current_lines and current_length + line_length > 3500:
+                chunks.append("\n".join(current_lines))
+                current_lines = []
+                current_length = 0
+            current_lines.append(line)
+            current_length += line_length
+        if current_lines:
+            chunks.append("\n".join(current_lines))
+
+        for chunk_index, chunk in enumerate(chunks, start=1):
+            try:
+                sent = self.bot.send_message(config.ADMIN_CHAT_ID, chunk)
+                if sent is None or getattr(sent, "_neurovia_delivery_failed", False):
+                    logger.error(
+                        "startup.pending_activity_report_send_failed | part=%s total_parts=%s",
+                        chunk_index,
+                        len(chunks),
+                    )
+                    continue
+            except Exception:
+                logger.exception(
+                    "startup.pending_activity_report_send_failed | part=%s total_parts=%s",
+                    chunk_index,
+                    len(chunks),
+                )
+                continue
+            if chunk_index < len(chunks):
+                time.sleep(PENDING_ACTIVITY_REPORT_CHUNK_DELAY_SECONDS)
+
     def _flush_pending_updates(self, bot_username: str | None) -> None:
         """Подтверждает накопленные updates и уведомляет подходящие чаты один раз."""
         cutoff_ts = time.time() - PENDING_UPDATE_MAX_AGE_SECONDS
@@ -141,6 +376,12 @@ class Application:
         scanned_updates = 0
         skipped_updates = 0
         chat_recipients = {}
+        activity = {
+            "users": {},
+            "total": 0,
+            "messages": 0,
+            "callbacks": 0,
+        }
 
         queue_drained = False
         read_failed = False
@@ -179,16 +420,43 @@ class Application:
 
             scanned_updates += len(updates)
             for update in updates:
+                activity_event = self._pending_activity_event(
+                    update,
+                    cutoff_ts,
+                    bot_username,
+                )
+                if activity_event is not None:
+                    user_id = activity_event["user_id"]
+                    user_data = activity["users"].setdefault(
+                        user_id,
+                        {
+                            "user_id": user_id,
+                            "sender": activity_event["sender"],
+                            "chat_types": set(),
+                        },
+                    )
+                    user_data["chat_types"].add(activity_event["chat_type"])
+                    activity["total"] += 1
+                    event_counter = (
+                        "callbacks"
+                        if activity_event["event_type"] == "callback"
+                        else "messages"
+                    )
+                    activity[event_counter] += 1
+
                 message = getattr(update, "message", None)
                 if message is None:
                     skipped_updates += 1
                     continue
 
-                chat_id = getattr(getattr(message, "chat", None), "id", None)
+                chat = getattr(message, "chat", None)
+                chat_id = getattr(chat, "id", None)
+                chat_type = getattr(chat, "type", None)
                 sender = getattr(message, "from_user", None)
                 message_date = getattr(message, "date", None)
                 if (
                     chat_id is None
+                    or chat_type not in {"private", "group", "supergroup"}
                     or chat_id in config.SILENT_CHAT_IDS
                     or sender is None
                     or getattr(sender, "is_bot", False)
@@ -290,6 +558,11 @@ class Application:
                 continue
             notified_chats += 1
             time.sleep(0.05)
+
+        self._send_pending_activity_report(
+            activity,
+            queue_drained=queue_drained,
+        )
 
         logger.info(
             "startup.pending_updates_flushed | scanned_updates=%s "

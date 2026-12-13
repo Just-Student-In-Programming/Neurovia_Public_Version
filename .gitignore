@@ -203,3 +203,4 @@ desktop.ini
 *.bak
 *.orig
 *.rej
+/audit_dump.txt

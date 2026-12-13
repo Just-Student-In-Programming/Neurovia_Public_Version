@@ -14,6 +14,12 @@ from core.application import (
 )
 
 
+@pytest.fixture(autouse=True)
+def disable_admin_activity_reports_by_default(monkeypatch):
+    """Keep admin notifications opt-in in tests that do not cover the report."""
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", 0)
+
+
 class FakeBot:
     def __init__(self, polling_effects):
         self.polling_effects = iter(polling_effects)
@@ -519,10 +525,28 @@ def test_dependent_services_remain_open_when_telegram_workers_fail_to_stop(monke
 
 
 
-def _pending_message(chat_id, user_id, *, date, text="hello", is_bot=False):
+def _pending_message(
+    chat_id,
+    user_id,
+    *,
+    date,
+    text="hello",
+    is_bot=False,
+    chat_type=None,
+    first_name=None,
+    username=None,
+):
     return SimpleNamespace(
-        chat=SimpleNamespace(id=chat_id),
-        from_user=SimpleNamespace(id=user_id, is_bot=is_bot),
+        chat=SimpleNamespace(
+            id=chat_id,
+            type=chat_type or ("private" if chat_id > 0 else "group"),
+        ),
+        from_user=SimpleNamespace(
+            id=user_id,
+            is_bot=is_bot,
+            first_name=first_name,
+            username=username,
+        ),
         date=date,
         text=text,
     )
@@ -680,3 +704,176 @@ def test_pending_updates_drop_backlog_when_safety_page_limit_is_reached(monkeypa
     assert len(bot.get_updates_calls) == 101
     assert bot.delete_webhook_calls == [{"drop_pending_updates": True}]
     assert len(bot.sent_messages) == 10_000
+
+
+
+def test_pending_activity_report_counts_unique_people_messages_and_callbacks(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+
+    registered_user = SimpleNamespace(
+        id=20,
+        first_name="Registered",
+        username="registered",
+    )
+    updates = [
+        SimpleNamespace(
+            update_id=1,
+            message=_pending_message(
+                10, 10, date=now - 10, first_name="New", username="new_person"
+            ),
+        ),
+        SimpleNamespace(
+            update_id=2,
+            message=_pending_message(
+                10, 10, date=now - 9, text="/help@neurovia_test_bot",
+                first_name="New", username="new_person",
+            ),
+        ),
+        SimpleNamespace(
+            update_id=3,
+            message=_pending_message(
+                -100, 20, date=now - 8, first_name="Registered",
+                username="registered",
+            ),
+        ),
+        SimpleNamespace(
+            update_id=4,
+            callback_query=SimpleNamespace(
+                id="callback-1",
+                from_user=registered_user,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=-100, type="group"),
+                    date=now - 7,
+                ),
+                data="menu:help",
+            ),
+        ),
+    ]
+
+    class UserRepositoryStub:
+        def get_all(self):
+            return {"20": {"user_id": "20"}}
+
+    bot = PendingUpdatesBot([updates])
+    app = Application(
+        bot,
+        FakeGroq(),
+        FakeService(),
+        user_repository=UserRepositoryStub(),
+    )
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    report = next(
+        text for chat_id, text in bot.sent_messages if chat_id == -999
+    )
+    assert "Уникальных людей: 2" in report
+    assert "Новых (не зарегистрированы): 1" in report
+    assert "Зарегистрированных: 1" in report
+    assert "Всего взаимодействий: 4" in report
+    assert "Сообщений и команд: 3" in report
+    assert "Нажатий inline-кнопок: 1" in report
+    assert "New (@new_person)" in report
+    assert "Registered (@registered)" in report
+    assert "личный чат" in report
+    assert "группа" in report
+    assert "Новые пользователи:" in report
+    assert "Зарегистрированные пользователи:" in report
+
+
+def test_pending_activity_report_limits_user_details_to_one_hundred(monkeypatch):
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+    users = {
+        str(user_id): {
+            "user_id": str(user_id),
+            "sender": SimpleNamespace(
+                first_name=f"User{user_id}",
+                last_name=None,
+                username=None,
+            ),
+            "chat_types": {"private"},
+        }
+        for user_id in range(1, 106)
+    }
+    bot = PendingUpdatesBot([])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._send_pending_activity_report(
+        {
+            "users": users,
+            "total": 125,
+            "messages": 120,
+            "callbacks": 5,
+        },
+        queue_drained=True,
+    )
+
+    report = "\n".join(
+        text for chat_id, text in bot.sent_messages if chat_id == -999
+    )
+    assert "Уникальных людей: 105" in report
+    assert "Всего взаимодействий: 125" in report
+    assert "Остальные 5 пользователей не перечислены (лимит: 100)." in report
+    assert sum(
+        "— личный чат" in line
+        for line in report.splitlines()
+    ) == 100
+
+
+def test_pending_activity_report_excludes_channels_bots_and_anonymous_senders(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+    channel_message = _pending_message(
+        -100, 1, date=now - 1, chat_type="channel"
+    )
+    anonymous_message = SimpleNamespace(
+        chat=SimpleNamespace(id=-200, type="supergroup"),
+        sender_chat=SimpleNamespace(id=-200),
+        date=now - 1,
+    )
+    bot_message = _pending_message(
+        2, 2, date=now - 1, is_bot=True
+    )
+    updates = [
+        SimpleNamespace(update_id=1, message=channel_message),
+        SimpleNamespace(update_id=2, message=anonymous_message),
+        SimpleNamespace(update_id=3, message=bot_message),
+    ]
+    bot = PendingUpdatesBot([updates])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert not any(chat_id == -999 for chat_id, _ in bot.sent_messages)
+
+
+def test_pending_activity_report_failure_does_not_interrupt_startup_flush(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+
+    class FailingAdminBot(PendingUpdatesBot):
+        def send_message(self, chat_id, text):
+            if chat_id == -999:
+                raise RuntimeError("admin group unavailable")
+            return super().send_message(chat_id, text)
+
+    bot = FailingAdminBot([[
+        SimpleNamespace(
+            update_id=1,
+            message=_pending_message(10, 10, date=now - 1),
+        )
+    ]])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert bot.get_updates_calls[-1]["offset"] == 2

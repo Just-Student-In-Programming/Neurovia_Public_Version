@@ -276,3 +276,256 @@ def test_successful_subscription_resumes_start_handler_once(monkeypatch):
     assert bot.edited_message[0] == (
         "✅ Подписка подтверждена. Neurovia снова доступна."
     )
+
+
+
+def test_repeated_non_member_messages_send_only_one_prompt_per_cooldown(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    handlers = SubscriptionHandlers(bot, service)
+    first = types.Message.de_json(json.dumps({
+        "message_id": 10,
+        "date": 1760000000,
+        "chat": {"id": 456, "type": "private"},
+        "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+        "text": "hello",
+    }))
+    second = types.Message.de_json(json.dumps({
+        "message_id": 11,
+        "date": 1760000001,
+        "chat": {"id": 456, "type": "private"},
+        "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+        "text": "again",
+    }))
+
+    assert handlers.admit_update(first) is False
+    assert handlers.admit_update(second) is False
+    assert len(bot.messages) == 1
+    assert len(bot.calls) == 1
+
+
+def test_prompt_cooldown_is_released_when_telegram_send_fails(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    attempts = []
+
+    def flaky_send(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary send failure")
+        bot.messages.append((args[0], args[1], kwargs))
+
+    bot.send_message = flaky_send
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    handlers = SubscriptionHandlers(bot, service)
+    message = types.Message.de_json(json.dumps({
+        "message_id": 12,
+        "date": 1760000000,
+        "chat": {"id": 456, "type": "private"},
+        "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+        "text": "hello",
+    }))
+
+    assert handlers.admit_update(message) is False
+    assert handlers.admit_update(message) is False
+    assert len(attempts) == 2
+    assert len(bot.messages) == 1
+
+
+def test_subscription_callback_is_acknowledged_before_provider_check(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    original_check = service.check
+
+    def check(user_id, *, force=False):
+        assert hasattr(bot, "callback_answer")
+        return original_check(user_id, force=force)
+
+    service.check = check
+    handlers = SubscriptionHandlers(bot, service)
+    handlers.register_handlers()
+    _predicate, callback_handler = bot.callback_handlers[0]
+    callback = SimpleNamespace(
+        id="callback-fast-ack",
+        data="nvsub:check",
+        from_user=SimpleNamespace(id=123),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=456),
+            message_id=790,
+            reply_markup=None,
+        ),
+    )
+
+    callback_handler(callback)
+
+    assert bot.callback_answer[0] == "callback-fast-ack"
+
+
+def test_completed_prompt_cache_is_bounded_and_expires(monkeypatch):
+    import handlers.subscription_handlers as module
+
+    now = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    handlers = SubscriptionHandlers(
+        FakeBot(),
+        SubscriptionService(
+            lambda *_args: SimpleNamespace(status="member"),
+            channel_id=-100123,
+            channel_url="https://t.me/example",
+        ),
+    )
+
+    for index in range(module._MAX_COMPLETED_PROMPTS + 5):
+        handlers._mark_prompt_completed((456, index, 123))
+
+    assert len(handlers._completed_prompts) == module._MAX_COMPLETED_PROMPTS
+    assert handlers._is_prompt_completed((456, 4, 123)) is False
+    assert handlers._is_prompt_completed((456, 5, 123)) is True
+
+    now[0] += module._COMPLETED_PROMPT_TTL_SECONDS + 1
+    assert handlers._is_prompt_completed((456, module._MAX_COMPLETED_PROMPTS + 4, 123)) is False
+    assert len(handlers._completed_prompts) == 0
+
+
+
+def test_subscription_prompts_have_a_global_per_second_cap(monkeypatch):
+    import handlers.subscription_handlers as module
+
+    now = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    handlers = SubscriptionHandlers(
+        FakeBot(),
+        SubscriptionService(
+            lambda *_args: SimpleNamespace(status="left"),
+            channel_id=-100123,
+            channel_url="https://t.me/example",
+        ),
+    )
+
+    claimed = [
+        handlers._claim_prompt((456, user_id, "join"))
+        for user_id in range(1, module._GLOBAL_PROMPTS_PER_SECOND + 6)
+    ]
+
+    assert sum(token is not None for token in claimed) == module._GLOBAL_PROMPTS_PER_SECOND
+    now[0] += 1.01
+    assert handlers._claim_prompt((456, 999, "join")) is not None
+
+
+
+def test_inflight_check_does_not_consume_actionable_join_prompt_cooldown(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    results = iter(("checking", "not_subscribed"))
+    service.check = lambda _user_id: next(results)
+    handlers = SubscriptionHandlers(bot, service)
+    message = types.Message.de_json(json.dumps({
+        "message_id": 13,
+        "date": 1760000000,
+        "chat": {"id": 456, "type": "private"},
+        "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+        "text": "hello",
+    }))
+
+    assert handlers.admit_update(message) is False
+    assert bot.messages == []
+    assert handlers.admit_update(message) is False
+    assert len(bot.messages) == 1
+    markup = bot.messages[0][2]["reply_markup"]
+    assert markup.keyboard[0][0].url == "https://t.me/example"
+
+
+def test_subscription_join_prompt_can_follow_transient_unavailable_notice(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    results = iter(("unavailable", "not_subscribed"))
+    service.check = lambda _user_id: next(results)
+    handlers = SubscriptionHandlers(bot, service)
+    message = types.Message.de_json(json.dumps({
+        "message_id": 14,
+        "date": 1760000000,
+        "chat": {"id": 456, "type": "private"},
+        "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+        "text": "hello",
+    }))
+
+    assert handlers.admit_update(message) is False
+    assert handlers.admit_update(message) is False
+    assert len(bot.messages) == 2
+    join_markup = bot.messages[1][2]["reply_markup"]
+    assert join_markup.keyboard[0][0].url == "https://t.me/example"
+
+
+
+def test_callback_after_transient_error_restores_join_link(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    bot = FakeBot()
+    service = SubscriptionService(
+        bot.get_chat_member,
+        channel_id=-100123,
+        channel_url="https://t.me/example",
+    )
+    service.check = lambda _user_id, force=False: "not_subscribed"
+    handlers = SubscriptionHandlers(bot, service)
+    handlers.register_handlers()
+    _predicate, callback_handler = bot.callback_handlers[0]
+
+    retry_markup = types.InlineKeyboardMarkup()
+    retry_markup.add(
+        types.InlineKeyboardButton(
+            "🔄 Повторить проверку",
+            callback_data="nvsub:check",
+        )
+    )
+    callback = SimpleNamespace(
+        id="callback-restore-join",
+        data="nvsub:check",
+        from_user=SimpleNamespace(id=123),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=456),
+            message_id=791,
+            reply_markup=retry_markup,
+        ),
+    )
+
+    callback_handler(callback)
+
+    updated_markup = bot.edited_message[1]["reply_markup"]
+    assert updated_markup.keyboard[0][0].url == "https://t.me/example"
+    assert updated_markup.keyboard[1][0].callback_data == "nvsub:check"

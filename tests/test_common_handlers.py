@@ -848,3 +848,37 @@ def test_failed_ai_processing_does_not_send_category_warning(monkeypatch):
 
     assert bot.sent[-1][1] == "Не получилось обработать запрос. Попробуй немного позже."
     assert warnings == []
+
+
+
+def test_typing_workers_are_bounded_when_telegram_action_stalls(monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(common, "_typing_worker_slots", threading.BoundedSemaphore(1))
+
+    class BlockingBot:
+        def send_chat_action(self, _chat_id, _action):
+            entered.set()
+            assert release.wait(timeout=2)
+
+    first_stop = threading.Event()
+    first = common._start_typing_worker(BlockingBot(), 123, first_stop)
+    assert first is not None
+    assert entered.wait(timeout=1)
+
+    second = common._start_typing_worker(BlockingBot(), 456, threading.Event())
+    assert second is None
+
+    first_stop.set()
+    release.set()
+    first.join(timeout=1)
+    assert not first.is_alive()
+
+    third_stop = threading.Event()
+    third = common._start_typing_worker(BlockingBot(), 789, third_stop)
+    assert third is not None
+    third_stop.set()
+    third.join(timeout=1)
+    assert not third.is_alive()

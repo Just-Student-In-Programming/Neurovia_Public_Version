@@ -120,7 +120,12 @@ class LifecycleClient:
                     except Exception:
                         logger.exception("Could not change Neurovia maintenance mode.")
                     try:
-                        connection.send({"type": "maintenance_ack", "enabled": enabled, "success": succeeded})
+                        connection.send({
+                            "type": "maintenance_ack",
+                            "request_id": request.get("request_id"),
+                            "enabled": enabled,
+                            "success": succeeded,
+                        })
                     except (EOFError, OSError):
                         logger.warning("Could not acknowledge maintenance mode change.")
                         return

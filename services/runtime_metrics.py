@@ -18,6 +18,7 @@ _instance_lock = RLock()
 
 
 def set_current_user(user_id: int | None):
+    """Set the context-local user ID, normalizing invalid IDs to None."""
     valid_user = (
         isinstance(user_id, int)
         and not isinstance(user_id, bool)
@@ -27,10 +28,12 @@ def set_current_user(user_id: int | None):
 
 
 def reset_current_user(token) -> None:
+    """Restore the context-local user ID from a saved token."""
     _current_user_id.reset(token)
 
 
 def current_user_id() -> int | None:
+    """Return the user ID associated with the current execution context."""
     return _current_user_id.get()
 
 
@@ -133,6 +136,7 @@ class RuntimeMetrics:
         )
 
     def record_llm_latency(self, latency_ms: float) -> None:
+        """Record a valid finite, non-negative LLM latency sample."""
         if isinstance(latency_ms, bool):
             return
         try:
@@ -144,6 +148,7 @@ class RuntimeMetrics:
         self.store.record_latency_sample(sample, self._now())
 
     def record_llm_response(self, latency_ms: float) -> None:
+        """Record a valid finite, non-negative LLM response duration."""
         if isinstance(latency_ms, bool):
             return
         try:
@@ -155,6 +160,7 @@ class RuntimeMetrics:
         self.store.record_response(duration, self._now())
 
     def record_llm_error(self, model: str | None, exc: Exception) -> None:
+        """Persist a sanitized summary of an LLM request failure."""
         raw_status = getattr(exc, "status_code", None)
         status_code = (
             raw_status
@@ -185,11 +191,14 @@ class RuntimeMetrics:
             self.store.record_rate_limits(values, self._now())
 
     def snapshot(self) -> dict:
-        """Return the current aggregate metrics snapshot from the persistent store."""
-        return self.store.snapshot(self._now())
+        """Return aggregate metrics with the documented admin-exclusion scope."""
+        snapshot = self.store.snapshot(self._now())
+        snapshot["user_stats_exclude_admins"] = True
+        return snapshot
 
 
 def get_runtime_metrics() -> RuntimeMetrics:
+    """Return the process-wide runtime metrics manager singleton."""
     global _instance
     with _instance_lock:
         if _instance is None:

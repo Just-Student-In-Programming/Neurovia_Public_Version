@@ -11,11 +11,11 @@ from storage.sqlite_connection import connect_database
 logger = logging.getLogger(__name__)
 
 
-def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = False) -> None:
+def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = False) -> bool:
     """Оптимизирует базу без активных операций и очищает WAL после завершения записей."""
     path = Path(database_path)
     if not path.exists():
-        return
+        return True
 
     connection = connect_database(
         path,
@@ -30,10 +30,33 @@ def maintain_database(database_path: str | Path, *, incremental_vacuum: bool = F
             "PRAGMA wal_checkpoint(TRUNCATE)"
         ).fetchone()
         if checkpoint is not None and int(checkpoint[0]) != 0:
-            raise RuntimeError(
-                f"WAL checkpoint remained busy for {path.name}: {tuple(checkpoint)}"
+            passive_checkpoint = connection.execute(
+                "PRAGMA wal_checkpoint(PASSIVE)"
+            ).fetchone()
+            if passive_checkpoint is None:
+                logger.warning(
+                    "[SQLITE][MAINTENANCE] passive checkpoint returned no status database=%s",
+                    path.name,
+                )
+                return False
+            busy, log_frames, checkpointed_frames = map(int, passive_checkpoint)
+            fully_checkpointed = (
+                busy == 0
+                and (log_frames < 0 or checkpointed_frames >= log_frames)
             )
+            logger.warning(
+                "[SQLITE][MAINTENANCE] truncate checkpoint busy; "
+                "passive checkpoint %s database=%s busy=%s "
+                "log_frames=%s checkpointed_frames=%s",
+                "completed" if fully_checkpointed else "partial",
+                path.name,
+                busy,
+                log_frames,
+                checkpointed_frames,
+            )
+            return False
         logger.info("[SQLITE][MAINTENANCE] completed database=%s", path.name)
+        return True
     finally:
         connection.close()
 
@@ -48,7 +71,8 @@ def run_default_sqlite_maintenance() -> bool:
         (MUSIC_CACHE_DB_PATH, True),
     ):
         try:
-            maintain_database(path, incremental_vacuum=incremental_vacuum)
+            if maintain_database(path, incremental_vacuum=incremental_vacuum) is False:
+                success = False
         except (OSError, sqlite3.Error, RuntimeError):
             success = False
             logger.exception(

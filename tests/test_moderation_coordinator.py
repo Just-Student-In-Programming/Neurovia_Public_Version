@@ -139,6 +139,62 @@ def test_eighth_update_warns_and_eleventh_applies_five_minute_mute(tmp_path, mon
     assert summary["muted_attempts_24h"] == 2
 
 
+def test_overall_warning_survives_action_rejection_during_update_admission(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", 0)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset())
+    repository = ModerationRepository(tmp_path / "moderation.sqlite3")
+
+    class HandlerBot(FakeBot):
+        def message_handler(self, **options):
+            def register(callback):
+                self.registered_callback = callback
+                return callback
+            return register
+
+    bot = HandlerBot()
+    coordinator = ModerationCoordinator(bot, repository)
+    guard = RequestGuard(min_interval_seconds=0, total_requests_per_minute=100)
+    wrap_bot_handler_registration(bot)
+    set_update_pre_admission_handler(None)
+    set_update_admission_handler(
+        lambda update: coordinator.admit_update(update, guard)
+    )
+    handled = []
+    try:
+        @bot.message_handler()
+        def handle(_message):
+            handled.append(True)
+
+        updates = [
+            make_message(text="/start", content_type="text")
+            for _ in range(3)
+        ]
+        updates.extend(
+            make_message(content_type="video")
+            for _ in range(4)
+        )
+        for update in updates:
+            bot.registered_callback(update)
+
+        rejected = make_message(text="/start", content_type="text")
+        bot.registered_callback(rejected)
+    finally:
+        set_update_admission_handler(None)
+        set_update_pre_admission_handler(None)
+
+    assert len(handled) == 7
+    assert any(
+        "8 из 9 доступных входящих обновлений" in message
+        for _chat_id, message, _kwargs in bot.messages
+    )
+    assert any(
+        "ограничен на <b>1 минуту</b>" in message
+        for _chat_id, message, _kwargs in bot.messages
+    )
+
+
 def test_non_telegram_or_incomplete_updates_do_not_create_moderation_users(tmp_path, monkeypatch):
     import config
 

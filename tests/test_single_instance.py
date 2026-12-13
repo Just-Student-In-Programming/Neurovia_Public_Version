@@ -52,3 +52,44 @@ def test_single_instance_lock_is_exclusive_across_processes(tmp_path):
         check=False,
     )
     assert available.returncode == 0
+
+
+
+def test_release_suppresses_unlock_oserror_and_releases_local_lock(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "logs" / "unlock-error.lock"
+    lock = SingleInstanceLock(path)
+    assert lock.acquire() is True
+
+    if os.name == "nt":
+        import msvcrt
+
+        unlock_operation = msvcrt.LK_UNLCK
+        real_lock = msvcrt.locking
+
+        def fail_unlock(fd, operation, count):
+            if operation == unlock_operation:
+                raise OSError("simulated unlock failure")
+            return real_lock(fd, operation, count)
+
+        monkeypatch.setattr(msvcrt, "locking", fail_unlock)
+        lock.release()
+        monkeypatch.setattr(msvcrt, "locking", real_lock)
+    else:
+        import fcntl
+
+        unlock_operation = fcntl.LOCK_UN
+        real_lock = fcntl.flock
+
+        def fail_unlock(fd, operation):
+            if operation == unlock_operation:
+                raise OSError("simulated unlock failure")
+            return real_lock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", fail_unlock)
+        lock.release()
+        monkeypatch.setattr(fcntl, "flock", real_lock)
+
+    assert lock.acquire() is True
+    lock.release()

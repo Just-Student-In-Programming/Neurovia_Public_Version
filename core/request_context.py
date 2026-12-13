@@ -138,13 +138,13 @@ def mark_request_rejected() -> None:
         request_rejected_var.set(True)
 
 
-def defer_until_after_handler(action) -> None:
-    """Откладывает уведомление до завершения текущего обработчика Telegram."""
+def defer_until_after_handler(action, *, preserve_on_rejection: bool = False) -> None:
+    """Откладывает уведомление до завершения обработчика с политикой для отказа."""
     actions = deferred_actions_var.get()
     if actions is None:
         action()
         return
-    actions.append(action)
+    actions.append((action, preserve_on_rejection))
 
 
 def flush_deferred_actions() -> None:
@@ -153,7 +153,8 @@ def flush_deferred_actions() -> None:
     if not actions:
         return
     pending, actions[:] = list(actions), []
-    for action in pending:
+    for entry in pending:
+        action = entry[0] if isinstance(entry, tuple) else entry
         try:
             action()
         except Exception:
@@ -162,11 +163,19 @@ def flush_deferred_actions() -> None:
             )
 
 
-def discard_deferred_actions() -> None:
-    """Удаляет отложенные уведомления при отклонении запроса или обработчика."""
+def discard_deferred_actions(*, preserve_on_rejection: bool = False) -> None:
+    """Удаляет отложенные уведомления, сохраняя явно разрешённые при отказе."""
     actions = deferred_actions_var.get()
-    if actions is not None:
+    if actions is None:
+        return
+    if not preserve_on_rejection:
         actions.clear()
+        return
+    actions[:] = [
+        entry
+        for entry in actions
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[1]
+    ]
 
 
 def set_session_id(session_id: str | int | None) -> None:
@@ -255,7 +264,10 @@ def wrap_bot_handler_registration(bot) -> None:
                                         _update_admission_handler is not None
                                         and not _update_admission_handler(update)
                                     ):
-                                        discard_deferred_actions()
+                                        discard_deferred_actions(
+                                            preserve_on_rejection=True
+                                        )
+                                        flush_deferred_actions()
                                         return None
                                 except Exception:
                                     logging.getLogger("telegram.admission").exception(
@@ -291,9 +303,10 @@ def wrap_bot_handler_registration(bot) -> None:
                                 # успешного завершения обработчика.
                                 if is_new_context:
                                     if request_rejected_var.get():
-                                        discard_deferred_actions()
-                                    else:
-                                        flush_deferred_actions()
+                                        discard_deferred_actions(
+                                            preserve_on_rejection=True
+                                        )
+                                    flush_deferred_actions()
                                 if is_new_context and not request_rejected_var.get():
                                     logging.getLogger("telegram.in").info(
                                         "handler.completed | handler=%s",

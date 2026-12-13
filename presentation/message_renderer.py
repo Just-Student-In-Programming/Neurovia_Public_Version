@@ -61,18 +61,45 @@ class MessageRenderer:
 
     @staticmethod
     def _markdown_to_plain_text(text: str) -> str:
-        """Remove Markdown control syntax for a readable plain-text fallback."""
-        text = re.sub(r"(?m)^[ ]{0,3}(\x60{3,}|~{3,})[^\r\n]*\r?\n", "", text)
-        text = re.sub(r"(?m)^[ ]{0,3}(\x60{3,}|~{3,})[ ]*$", "", text)
+        """Remove Markdown control syntax while preserving code and plain text."""
+        code_blocks = []
+
+        def preserve_fenced_code(match):
+            code_blocks.append(match.group(2))
+            return f"\x00NEUROVIA_CODE_{len(code_blocks) - 1}\x00"
+
+        text = re.sub(
+            r"(?ms)^[ ]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n(.*?)^[ ]{0,3}\1[ \t]*$",
+            preserve_fenced_code,
+            text,
+        )
+        text = re.sub(r"(?m)^[ ]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n", "", text)
+        text = re.sub(r"(?m)^[ ]{0,3}(`{3,}|~{3,})[ ]*$", "", text)
         text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
         text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", text)
         text = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", text)
         text = re.sub(r"(?m)^[ \t]*>[ \t]?", "", text)
         text = re.sub(r"(?m)^[ \t]*[-_=*]{3,}[ \t]*$", "", text)
-        text = re.sub(r"(\*\*|__|~~|\x60{1,2})(.*?)\1", r"\2", text, flags=re.DOTALL)
-        text = re.sub(r"(?<!\w)[*_]([^*_]+)[*_](?!\w)", r"\1", text)
-        text = re.sub(r"\\([\\\x60*_{}\[\]()#+\-.!|>])", r"\1", text)
+        text = re.sub(r"(\*\*|~~|`{1,2})([^\r\n]*?)\1", r"\2", text)
+        text = re.sub(
+            r"(?<!\w)__(?!_)([^_\r\n]+?)(?<!_)__(?!\w)",
+            r"\1",
+            text,
+        )
+        text = re.sub(
+            r"(?<!\w)\*([^\s*][^*\r\n]*?)\*(?!\w)",
+            r"\1",
+            text,
+        )
+        text = re.sub(
+            r"(?<!\w)_([^\s_][^_\r\n]*?)_(?!\w)",
+            r"\1",
+            text,
+        )
+        text = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
+        for index, code in enumerate(code_blocks):
+            text = text.replace(f"\x00NEUROVIA_CODE_{index}\x00", code)
         return text.strip()
 
     def _render_chunks(self, text: str, markdown: bool):

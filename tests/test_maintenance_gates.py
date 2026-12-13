@@ -5,6 +5,7 @@ os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-api-key")
 
 import handlers as handlers_module
+import core.bootstrap as bootstrap_module
 
 
 class FakeBot:
@@ -198,3 +199,104 @@ def test_global_shutdown_invalidates_top10_before_waiting_for_music_workers(monk
         "music_queue_cancel_and_join",
         "top10_join",
     ]
+
+
+
+def test_subscription_callback_registered_after_shared_maintenance_gate_is_blocked(monkeypatch):
+    from handlers.subscription_handlers import SubscriptionHandlers
+
+    bot = _register_with_stubbed_components(monkeypatch)
+    monkeypatch.setattr(
+        handlers_module,
+        "get_maintenance_state",
+        lambda: {"enabled": True},
+    )
+    service = Mock()
+    subscription_handlers = SubscriptionHandlers(bot, service)
+    subscription_handlers.register_handlers()
+
+    call = Mock(id="subscription-during-maintenance", data="nvsub:check")
+    first_options, first_handler = bot.callback_handlers[0]
+    subscription_options, _subscription_handler = bot.callback_handlers[-1]
+
+    assert first_options["func"](call) is True
+    assert subscription_options["func"](call) is True
+
+    # TeleBot dispatches the first matching callback handler; the central
+    # maintenance gate must consume the update before subscription can resume.
+    for options, handler in bot.callback_handlers:
+        predicate = options.get("func")
+        if predicate is None or predicate(call):
+            handler(call)
+            break
+
+    bot.answer_callback_query.assert_called_once()
+    service.check.assert_not_called()
+
+
+
+def test_maintenance_precedes_subscription_and_moderation_admission(monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module,
+        "get_maintenance_state",
+        lambda: {"enabled": True},
+    )
+    subscription = Mock()
+    subscription.admit_update.return_value = True
+    moderation = Mock()
+    moderation.admit_update.return_value = True
+    update = Mock(data="nvsub:check")
+
+    assert bootstrap_module._admit_update(
+        update,
+        subscription,
+        moderation,
+        Mock(),
+    ) is True
+
+    subscription.admit_update.assert_not_called()
+    moderation.admit_update.assert_not_called()
+
+
+def test_normal_admission_keeps_subscription_before_moderation(monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module,
+        "get_maintenance_state",
+        lambda: {"enabled": False},
+    )
+    subscription = Mock()
+    subscription.admit_update.return_value = True
+    moderation = Mock()
+    moderation.admit_update.return_value = True
+    update = Mock(data="ordinary")
+
+    assert bootstrap_module._admit_update(
+        update,
+        subscription,
+        moderation,
+        "request-guard",
+    ) is True
+
+    subscription.admit_update.assert_called_once_with(update)
+    moderation.admit_update.assert_called_once_with(update, "request-guard")
+
+
+def test_subscription_check_callback_bypasses_only_moderation(monkeypatch):
+    monkeypatch.setattr(
+        bootstrap_module,
+        "get_maintenance_state",
+        lambda: {"enabled": False},
+    )
+    subscription = Mock()
+    moderation = Mock()
+    update = Mock(data="nvsub:check")
+
+    assert bootstrap_module._admit_update(
+        update,
+        subscription,
+        moderation,
+        "request-guard",
+    ) is True
+
+    subscription.admit_update.assert_called_once_with(update)
+    moderation.admit_update.assert_not_called()

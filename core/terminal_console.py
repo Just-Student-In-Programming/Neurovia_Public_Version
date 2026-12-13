@@ -51,7 +51,7 @@ class TerminalConsole:
                 try:
                     self._process = subprocess.Popen(
                         [sys.executable, "-m", "core.console_client"],
-                        env=self._environment, cwd=str(Path.cwd()),
+                        env=self._environment, cwd=str(config.BASE_DIR),
                         creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True,
                     )
                     return True
@@ -76,7 +76,7 @@ class TerminalConsole:
                 self._thread.start()
                 self._process = subprocess.Popen(
                     [sys.executable, "-m", "core.console_client"],
-                    env=self._environment, cwd=str(Path.cwd()),
+                    env=self._environment, cwd=str(config.BASE_DIR),
                     creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True,
                 )
                 return True

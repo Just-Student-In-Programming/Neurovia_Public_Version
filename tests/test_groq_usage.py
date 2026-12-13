@@ -16,6 +16,7 @@ class FakeQuotaManager:
         self.finalized_whisper = []
         self.rate_limited = []
         self.uncertain = []
+        self.released = []
         self.headers = []
 
     def reserve_chat(self, model, estimated_tokens):
@@ -51,6 +52,9 @@ class FakeQuotaManager:
 
     def mark_uncertain(self, reservation_id):
         self.uncertain.append(reservation_id)
+
+    def release_reservation(self, reservation_id):
+        self.released.append(reservation_id)
 
     def observe_headers(self, model, headers, reservation_id=None):
         self.headers.append((model, headers, reservation_id))
@@ -144,6 +148,128 @@ def test_chat_completion_persists_safe_api_error_metadata_and_reraises(monkeypat
     metrics.record_llm_latency.assert_not_called()
 
 
+@pytest.mark.parametrize("status_code", [400, 401, 403, 422])
+def test_definite_provider_client_errors_release_chat_reservation(monkeypatch, status_code):
+    quota = install_quota_manager(monkeypatch)
+    error = RuntimeError("provider rejected request")
+    error.status_code = status_code
+    error.response = SimpleNamespace(headers={})
+    client = Mock()
+    client.chat.completions.create.side_effect = error
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(RuntimeError, match="provider rejected"):
+        groq_usage.chat_completion(client, model="model-x", messages=[])
+
+    assert quota.released == ["chat-reservation"]
+    assert quota.uncertain == []
+
+
+def test_local_sdk_validation_error_releases_chat_reservation(monkeypatch):
+    quota = install_quota_manager(monkeypatch)
+    client = Mock()
+    client.chat.completions.create.side_effect = TypeError("invalid SDK argument")
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(TypeError, match="invalid SDK argument"):
+        groq_usage.chat_completion(client, model="model-x", messages=[])
+
+    assert quota.released == ["chat-reservation"]
+    assert quota.uncertain == []
+
+
+def test_groq_raw_response_parse_error_keeps_reservation_uncertain(monkeypatch):
+    quota = install_quota_manager(monkeypatch)
+    raw = SimpleNamespace(parse=Mock(side_effect=TypeError("invalid raw response")), headers={})
+    endpoint = SimpleNamespace(with_raw_response=SimpleNamespace(create=Mock(return_value=raw)))
+
+    class GroqClient:
+        __module__ = "groq"
+
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=endpoint)
+
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(TypeError, match="invalid raw response"):
+        groq_usage.chat_completion(GroqClient(), model="model-x", messages=[])
+
+    assert quota.uncertain == ["chat-reservation"]
+    assert quota.released == []
+
+
+def test_groq_raw_request_validation_error_releases_reservation(monkeypatch):
+    quota = install_quota_manager(monkeypatch)
+    raw_endpoint = SimpleNamespace(create=Mock(side_effect=TypeError("invalid SDK argument")))
+    endpoint = SimpleNamespace(with_raw_response=raw_endpoint)
+
+    class GroqClient:
+        __module__ = "groq"
+
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=endpoint)
+
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(TypeError, match="invalid SDK argument"):
+        groq_usage.chat_completion(GroqClient(), model="model-x", messages=[])
+
+    assert quota.released == ["chat-reservation"]
+    assert quota.uncertain == []
+
+
+@pytest.mark.parametrize("status_code", [408, 425, 499, 500])
+def test_ambiguous_provider_errors_keep_chat_reservation_uncertain(monkeypatch, status_code):
+    quota = install_quota_manager(monkeypatch)
+    error = RuntimeError("provider outcome is ambiguous")
+    error.status_code = status_code
+    error.response = SimpleNamespace(headers={})
+    client = Mock()
+    client.chat.completions.create.side_effect = error
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(RuntimeError, match="provider outcome is ambiguous"):
+        groq_usage.chat_completion(client, model="model-x", messages=[])
+
+    assert quota.uncertain == ["chat-reservation"]
+    assert quota.released == []
+
+
+def test_definite_whisper_client_error_releases_audio_reservation(monkeypatch):
+    quota = install_quota_manager(monkeypatch)
+    error = RuntimeError("invalid audio payload")
+    error.status_code = 400
+    error.response = SimpleNamespace(headers={})
+    client = Mock()
+    client.audio.transcriptions.create.side_effect = error
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(RuntimeError, match="invalid audio payload"):
+        groq_usage.audio_transcription(
+            client,
+            audio_seconds=12.0,
+            model="whisper-model",
+            file=object(),
+        )
+
+    assert quota.released == ["whisper-reservation"]
+    assert quota.uncertain == []
+
+
+def test_chat_reservation_is_released_when_dispatch_marking_fails(monkeypatch):
+    quota = install_quota_manager(monkeypatch)
+    quota.mark_dispatched = Mock(side_effect=OSError("quota database unavailable"))
+    client = Mock()
+    monkeypatch.setattr(groq_usage, "get_runtime_metrics", lambda: Mock())
+
+    with pytest.raises(OSError, match="quota database unavailable"):
+        groq_usage.chat_completion(client, model="model-x", messages=[])
+
+    client.chat.completions.create.assert_not_called()
+    assert quota.released == ["chat-reservation"]
+    assert quota.uncertain == []
+
+
 def test_chat_completion_can_exclude_classifier_from_latency(monkeypatch):
     quota = install_quota_manager(monkeypatch)
     client = Mock()
@@ -232,6 +358,34 @@ def test_token_request_larger_than_minute_quota_has_no_retry_estimate(tmp_path):
 
     assert caught.value.reason == "tokens_per_minute"
     assert caught.value.retry_after is None
+
+
+def test_release_reservation_removes_its_quota_usage(tmp_path):
+    from storage.sqlite_groq_quota import SQLiteGroqQuotaStore
+
+    store = SQLiteGroqQuotaStore(tmp_path / "quota.sqlite3")
+    limits = {"rpm": 1, "rpd": 1, "tpm": 100, "tpd": 100}
+    reservation_id = store.reserve(
+        model="model-x",
+        kind="chat",
+        now=1000.0,
+        limits=limits,
+        safety_margin=1.0,
+        estimated_tokens=50,
+    )
+    store.mark_dispatched(reservation_id)
+    store.release_reservation(reservation_id)
+
+    replacement = store.reserve(
+        model="model-x",
+        kind="chat",
+        now=1000.0,
+        limits=limits,
+        safety_margin=1.0,
+        estimated_tokens=50,
+    )
+
+    assert replacement
 
 
 def test_missing_provider_retry_after_is_unknown(monkeypatch):

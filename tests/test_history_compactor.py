@@ -195,3 +195,27 @@ def test_group_compaction_never_creates_user_scope_for_unknown_actor(monkeypatch
     assert HistoryCompactor(object(), history).compact_if_needed(123, None) is False
     assert calls == []
     assert history.completed == []
+
+def test_oversized_first_archive_message_does_not_block_compaction(monkeypatch):
+    pending = make_pending()
+    original_content = "x" * (HistoryCompactor.MAX_TRANSCRIPT_CHARS + 5000)
+    pending[0]["content"] = original_content
+    history = FakeHistory(pending=pending)
+    captured = {}
+    payload = {"summary": "Архив сжат.", "memories": []}
+
+    def completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+    monkeypatch.setattr("services.history_compactor.chat_completion", completion)
+
+    assert HistoryCompactor(object(), history).compact_if_needed(123, 123) is True
+    assert history.completed[0]["through_message_id"] == 12
+    transcript = captured["messages"][1]["content"]
+    assert "…[message truncated]" in transcript
+    assert len(transcript) < HistoryCompactor.MAX_TRANSCRIPT_CHARS + 10000
+    assert history.pending[0]["content"] == original_content
+

@@ -427,3 +427,88 @@ def test_username_lookup_ignores_at_prefix_and_case(tmp_path):
     assert store.find_user_id_by_username("@testuser") == 12345
     assert store.find_user_id_by_username("TESTUSER") == 12345
     assert store.find_user_id_by_username("@missing") is None
+
+
+
+def test_retention_prunes_old_operational_rows_but_preserves_audit_history(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+
+    store.record_user_event(
+        101,
+        event_key="event-100d",
+        now=now - timedelta(days=100),
+    )
+    store.record_user_event(
+        101,
+        event_key="event-45d",
+        now=now - timedelta(days=45),
+    )
+    store.record_incoming_attempt(
+        101,
+        attempt_key="attempt-old",
+        now=now - timedelta(days=2),
+    )
+    store.record_incoming_attempt(
+        101,
+        attempt_key="attempt-recent",
+        now=now - timedelta(minutes=1),
+    )
+    store.record_rejection(
+        101,
+        category="text",
+        reason="rate_limit",
+        now=now - timedelta(days=100),
+    )
+    # Simulate stale operational data belonging to an inactive user. The
+    # per-user cleanup in record_incoming_attempt cannot remove this row.
+    with store._connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO moderation_attempts(user_id, attempt_key, attempted_at)
+            VALUES (?, ?, ?)
+            """,
+            (
+                202,
+                "inactive-attempt-old",
+                (now - timedelta(days=2)).isoformat(timespec="microseconds"),
+            ),
+        )
+
+    deleted = store.prune_retention(now=now)
+
+    assert deleted == {"user_events": 1, "attempts": 1}
+    with store._connection() as connection:
+        events = connection.execute(
+            "SELECT event_key FROM moderation_user_events WHERE user_id = ?",
+            (101,),
+        ).fetchall()
+        attempts = connection.execute(
+            "SELECT attempt_key FROM moderation_attempts WHERE user_id = ?",
+            (101,),
+        ).fetchall()
+        inactive_attempts = connection.execute(
+            "SELECT attempt_key FROM moderation_attempts WHERE user_id = ?",
+            (202,),
+        ).fetchall()
+        episodes = connection.execute(
+            "SELECT COUNT(*) FROM moderation_episodes WHERE user_id = ?",
+            (101,),
+        ).fetchone()[0]
+        event_indexes = {
+            row["name"]
+            for row in connection.execute("PRAGMA index_list(moderation_user_events)")
+        }
+        attempt_indexes = {
+            row["name"]
+            for row in connection.execute("PRAGMA index_list(moderation_attempts)")
+        }
+
+    event_keys = {row["event_key"] for row in events}
+    assert "event-100d" not in event_keys
+    assert {"event-45d", "attempt-old", "attempt-recent"}.issubset(event_keys)
+    assert [row["attempt_key"] for row in attempts] == ["attempt-recent"]
+    assert inactive_attempts == []
+    assert episodes == 1
+    assert "idx_moderation_user_events_time" in event_indexes
+    assert "idx_moderation_attempts_time" in attempt_indexes

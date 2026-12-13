@@ -332,3 +332,32 @@ def test_active_music_refinement_is_routed_before_general_ai(monkeypatch):
     assert callable(refinement.call_args.kwargs["on_admitted"])
     process_ai_message.assert_not_called()
 
+
+
+
+def test_text_reply_to_message_passes_text_as_transient_routing_context(monkeypatch):
+    bot = FakeBot()
+    calls = []
+    monkeypatch.setattr(
+        "handlers.message_handlers.process_ai_message",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    register_message_handlers(
+        bot=bot,
+        ai_service=SimpleNamespace(),
+        music_pending=ModeManager(),
+        execute_music_search=Mock(),
+    )
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=123),
+        from_user=SimpleNamespace(id=456, first_name="Alice", username="alice"),
+        message_id=91,
+        date=None,
+        caption=None,
+        text="Что за песня?",
+        reply_to_message=SimpleNamespace(text="A long lyric fragment from the song", caption=None),
+    )
+
+    bot.handlers["text"](message)
+
+    assert calls[0][1]["routing_context"] == "A long lyric fragment from the song"

@@ -21,6 +21,8 @@ user_logger = logging.getLogger("neurovia.user")
 _UNSET_MESSAGE_CONTENT = object()
 _quota_notice_lock = threading.Lock()
 _quota_notice_times: dict[tuple[int, int, str], float] = {}
+_TYPING_WORKER_LIMIT = 4
+_typing_worker_slots = threading.BoundedSemaphore(_TYPING_WORKER_LIMIT)
 
 
 def send_quota_notice(
@@ -311,6 +313,38 @@ def _typing_worker(
         stop_event.wait(3)
 
 
+def _start_typing_worker(bot, chat_id: int, stop_event: threading.Event):
+    """Starts a typing worker only when bounded background capacity is available."""
+    if not _typing_worker_slots.acquire(blocking=False):
+        logger.debug(
+            "typing.worker_capacity_reached | chat=%s limit=%s",
+            chat_id,
+            _TYPING_WORKER_LIMIT,
+        )
+        return None
+
+    def run_worker() -> None:
+        try:
+            _typing_worker(bot, chat_id, stop_event)
+        finally:
+            _typing_worker_slots.release()
+
+    try:
+        thread = start_context_thread(
+            run_worker,
+            name=f"typing-{chat_id}",
+        )
+    except Exception:
+        _typing_worker_slots.release()
+        raise
+
+    # Test doubles and alternative thread adapters may return a lightweight
+    # handle without executing the target; they do not own a semaphore slot.
+    if not isinstance(thread, threading.Thread):
+        _typing_worker_slots.release()
+    return thread
+
+
 class TypingStatus:
     """Own one typing-action worker across a multi-stage request."""
 
@@ -322,10 +356,8 @@ class TypingStatus:
 
     def __enter__(self):
         try:
-            self.thread = start_context_thread(
-                _typing_worker,
-                name=f"typing-{self.chat_id}",
-                args=(self.bot, self.chat_id, self.stop_event),
+            self.thread = _start_typing_worker(
+                self.bot, self.chat_id, self.stop_event
             )
         except Exception:
             # A status indicator is best-effort; it must not prevent media
@@ -373,6 +405,7 @@ def process_ai_message(
     on_admitted=None,
     guard_checked: bool = False,
     guard_decision=None,
+    routing_context: str | None = None,
 ) -> None:
     """Generate and deliver one AI response while enforcing per-user limits."""
     request_started = get_request_started_at() or time.perf_counter()
@@ -422,11 +455,7 @@ def process_ai_message(
             actor_id if actor_id else (abs(chat_id) if chat_id else None)
         )
         if owns_typing_status:
-            typing_thread = start_context_thread(
-                _typing_worker,
-                name=f"typing-{chat_id}",
-                args=(bot, chat_id, stop_event),
-            )
+            typing_thread = _start_typing_worker(bot, chat_id, stop_event)
         result = ai_service.generate(
             user_text=user_text,
             chat_id=chat_id,
@@ -435,6 +464,7 @@ def process_ai_message(
             actor_id=actor_id,
             actor_name=actor_name,
             request_type=request_type,
+            routing_context=routing_context,
         )
         if result.action == "music_search":
             if on_music_search is None:

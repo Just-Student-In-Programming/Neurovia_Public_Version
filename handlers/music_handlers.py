@@ -130,6 +130,8 @@ class MusicSearchSession:
 
 SESSION_TTL_SECONDS = 30 * 60
 AWAITING_CLUE_TTL_SECONDS = 3 * 60
+MUSIC_UI_TTL_SECONDS = SESSION_TTL_SECONDS
+MAX_MUSIC_UI_SCREENS = 1000
 ANONYMOUS_SESSION_KEY_OFFSET = 1 << 62
 LYRICS_PAGE_MAX_CHARS = 1100
 LYRICS_INPUT_MAX_CHARS = 20000
@@ -887,11 +889,60 @@ def register_music_handlers(
             with expired_session.upload_lock:
                 pass
             delete_music_screen(expired_key[0], actor_id=expired_key[1])
+        _prune_music_ui_state(now)
         return session
 
     lyrics_state = LyricsUIState()
     music_ui_messages: dict[tuple[int, int], int] = {}
     music_ui_states: dict[tuple[int, int], str] = {}
+    music_ui_access: OrderedDict[tuple[int, int], float] = OrderedDict()
+
+    def _cleanup_music_ui_entries(entries) -> None:
+        for (chat_id, _actor_id), message_id, state in entries:
+            if message_id is None:
+                continue
+            try:
+                if state == "lyrics_page":
+                    bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=None,
+                    )
+                else:
+                    bot.delete_message(chat_id, message_id)
+            except Exception:
+                logger.debug(
+                    "Не удалось очистить устаревший музыкальный экран. Чат: %s.",
+                    chat_id,
+                    exc_info=True,
+                )
+
+    def _prune_music_ui_state(now: float | None = None) -> None:
+        """Expire inactive music screens and enforce the bounded UI-state cache."""
+        current = time.monotonic() if now is None else now
+        removed = []
+        with sessions_lock:
+            for key, accessed_at in tuple(music_ui_access.items()):
+                if current - accessed_at < MUSIC_UI_TTL_SECONDS:
+                    continue
+                removed.append((
+                    key,
+                    music_ui_messages.pop(key, None),
+                    music_ui_states.pop(key, None),
+                ))
+                music_ui_access.pop(key, None)
+
+            max_screens = max(1, MAX_MUSIC_UI_SCREENS)
+            while len(music_ui_access) > max_screens:
+                key, _accessed_at = music_ui_access.popitem(last=False)
+                removed.append((
+                    key,
+                    music_ui_messages.pop(key, None),
+                    music_ui_states.pop(key, None),
+                ))
+
+        _cleanup_music_ui_entries(removed)
+
     def lyrics_key(scope_key: tuple[int, int], track_id: str):
         return lyrics_state.key(scope_key, track_id)
 
@@ -942,6 +993,7 @@ def register_music_handlers(
         actor_id: int | None = None,
     ) -> None:
         """Replace this user's temporary music screen with a fresh message."""
+        _prune_music_ui_state()
         key = session_key(chat_id, actor_id)
         with sessions_lock:
             previous_id = message_id or music_ui_messages.get(key)
@@ -967,6 +1019,9 @@ def register_music_handlers(
         with sessions_lock:
             music_ui_messages[key] = sent_messages[-1].message_id
             music_ui_states[key] = state
+            music_ui_access[key] = time.monotonic()
+            music_ui_access.move_to_end(key)
+        _prune_music_ui_state()
 
     def delete_music_screen(
         chat_id: int,
@@ -979,9 +1034,15 @@ def register_music_handlers(
             else:
                 keys = [session_key(chat_id, actor_id)]
             removed = [
-                (key, music_ui_messages.pop(key, None), music_ui_states.pop(key, None))
+                (
+                    key,
+                    music_ui_messages.pop(key, None),
+                    music_ui_states.pop(key, None),
+                )
                 for key in keys
             ]
+            for key in keys:
+                music_ui_access.pop(key, None)
 
         for _key, message_id, state in removed:
             if message_id is None or state == "lyrics_page":
@@ -1303,6 +1364,26 @@ def register_music_handlers(
                                 song_candidates[:5],
                                 max_results=5,
                             )
+
+                    # A verified lyric candidate may still be absent from the
+                    # audio catalog. Retry once using the user's original clue.
+                    if (
+                        not results
+                        and query
+                        and not session.cancel_event.is_set()
+                        and is_current(chat_id, session)
+                    ):
+                        logger.info(
+                            "[MUSIC][CANDIDATES][DIRECT_FALLBACK] chat=%s search=%s query_len=%s",
+                            chat_id,
+                            session.session_id,
+                            len(query),
+                        )
+                        direct_method = getattr(music_service, "search", None)
+                        if not callable(direct_method):
+                            direct_method = getattr(music_service, "search_tracks", None)
+                        if callable(direct_method):
+                            results = call_provider_search(direct_method, query)
                 else:
                     search_method = getattr(music_service, "search", None)
                     if search_method is None:
@@ -2976,6 +3057,7 @@ def register_music_handlers(
                 "⏳ Готовим выбранный трек...",
                 chat_id,
                 call.message.message_id,
+                reply_markup=None,
             )
         except Exception:
             logger.debug("Не удалось изменить сообщение с результатами поиска.")
@@ -3457,6 +3539,7 @@ def register_music_handlers(
 
     @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("music_")))
     def handle_music_callbacks(call):
+        _prune_music_ui_state()
         chat_id = call.message.chat.id
         actor_id = getattr(call.from_user, "id", None)
         action = call.data.removeprefix("music_")
@@ -3471,6 +3554,9 @@ def register_music_handlers(
         with sessions_lock:
             current_message_id = music_ui_messages.get(scope_key)
             current_ui_state = music_ui_states.get(scope_key)
+            if current_message_id == call.message.message_id and scope_key in music_ui_access:
+                music_ui_access[scope_key] = time.monotonic()
+                music_ui_access.move_to_end(scope_key)
 
         if action.startswith("reject_"):
             try:

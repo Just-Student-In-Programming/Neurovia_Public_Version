@@ -65,6 +65,7 @@ def test_admin_activity_is_excluded_from_user_metrics_but_ai_usage_stays_aggrega
     assert "456" not in snapshot["users_month"]
     assert snapshot["users_month"]["123"]["requests"] == 1
     assert snapshot["users_month"]["123"]["tokens"] == 5
+    assert snapshot["user_stats_exclude_admins"] is True
 
     with sqlite3.connect(database_path) as connection:
         user_ids = {

@@ -425,12 +425,31 @@ class ProcessSupervisor:
 
         # Ответ IPC может занять до десяти секунд. Не удерживаем блокировку состояния
         # во время ожидания, иначе status() и очистка соединения будут заблокированы.
+        # Correlate acknowledgements so a response arriving after a previous timeout
+        # cannot be mistaken for the response to this request.
+        request_id = uuid.uuid4().hex
+        deadline = time.monotonic() + 10.0
         try:
-            connection.send({"action": "maintenance", "enabled": bool(enabled)})
-            if not hasattr(connection, "poll") or not connection.poll(10.0):
-                logger.warning("Neurovia did not acknowledge the maintenance mode change.")
-                return False
-            acknowledgement = connection.recv()
+            connection.send({
+                "action": "maintenance",
+                "request_id": request_id,
+                "enabled": bool(enabled),
+            })
+            acknowledgement = None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not hasattr(connection, "poll") or not connection.poll(remaining):
+                    logger.warning("Neurovia did not acknowledge the maintenance mode change.")
+                    return False
+                candidate = connection.recv()
+                if (
+                    isinstance(candidate, dict)
+                    and candidate.get("type") == "maintenance_ack"
+                    and candidate.get("request_id") == request_id
+                ):
+                    acknowledgement = candidate
+                    break
+                logger.debug("Ignored stale or unrelated lifecycle IPC acknowledgement.")
         except (EOFError, OSError, ValueError):
             logger.exception("Could not confirm maintenance mode request to Neurovia.")
             return False

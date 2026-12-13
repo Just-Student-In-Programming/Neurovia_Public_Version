@@ -1,5 +1,6 @@
 """Конфигурация Neurovia: переменные окружения, лимиты и пути ресурсов."""
 
+import math
 import os
 import shutil
 from pathlib import Path
@@ -43,6 +44,22 @@ def _get_positive_int_env(name: str, default: int) -> int:
         raise ValueError(f"{name} должен быть положительным целым числом.") from exc
     if value < 1:
         raise ValueError(f"{name} должен быть положительным целым числом.")
+    return value
+
+
+def _get_nonnegative_float_env(name: str, default: float) -> float:
+    """Читает конечное неотрицательное число из переменной окружения."""
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} должен быть конечным неотрицательным числом."
+        ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"{name} должен быть конечным неотрицательным числом."
+        )
     return value
 
 
@@ -158,48 +175,40 @@ GROQ_WHISPER_MODEL = "whisper-large-v3"
 
 # Лимиты организации Groq для текущего тарифа. Для каждой модели действует
 # отдельный бюджет; значения можно переопределить через переменные окружения.
-GROQ_CHAT_RPM = int(os.getenv("GROQ_CHAT_RPM", "30"))
-GROQ_CHAT_RPD = int(os.getenv("GROQ_CHAT_RPD", "1000"))
-GROQ_CHAT_TPM = int(os.getenv("GROQ_CHAT_TPM", "8000"))
-GROQ_CHAT_TPD = int(os.getenv("GROQ_CHAT_TPD", "200000"))
+GROQ_CHAT_RPM = _get_positive_int_env("GROQ_CHAT_RPM", 30)
+GROQ_CHAT_RPD = _get_positive_int_env("GROQ_CHAT_RPD", 1000)
+GROQ_CHAT_TPM = _get_positive_int_env("GROQ_CHAT_TPM", 8000)
+GROQ_CHAT_TPD = _get_positive_int_env("GROQ_CHAT_TPD", 200000)
 
-GROQ_CLASSIFIER_RPM = int(os.getenv("GROQ_CLASSIFIER_RPM", "30"))
-GROQ_CLASSIFIER_RPD = int(os.getenv("GROQ_CLASSIFIER_RPD", "1000"))
-GROQ_CLASSIFIER_TPM = int(os.getenv("GROQ_CLASSIFIER_TPM", "8000"))
-GROQ_CLASSIFIER_TPD = int(os.getenv("GROQ_CLASSIFIER_TPD", "200000"))
+GROQ_CLASSIFIER_RPM = _get_positive_int_env("GROQ_CLASSIFIER_RPM", 30)
+GROQ_CLASSIFIER_RPD = _get_positive_int_env("GROQ_CLASSIFIER_RPD", 1000)
+GROQ_CLASSIFIER_TPM = _get_positive_int_env("GROQ_CLASSIFIER_TPM", 8000)
+GROQ_CLASSIFIER_TPD = _get_positive_int_env("GROQ_CLASSIFIER_TPD", 200000)
 
-GROQ_VISION_RPM = int(os.getenv("GROQ_VISION_RPM", "30"))
-GROQ_VISION_RPD = int(os.getenv("GROQ_VISION_RPD", "1000"))
-GROQ_VISION_TPM = int(os.getenv("GROQ_VISION_TPM", "8000"))
-GROQ_VISION_TPD = int(os.getenv("GROQ_VISION_TPD", "200000"))
+GROQ_VISION_RPM = _get_positive_int_env("GROQ_VISION_RPM", 30)
+GROQ_VISION_RPD = _get_positive_int_env("GROQ_VISION_RPD", 1000)
+GROQ_VISION_TPM = _get_positive_int_env("GROQ_VISION_TPM", 8000)
+GROQ_VISION_TPD = _get_positive_int_env("GROQ_VISION_TPD", 200000)
 
-GROQ_WHISPER_RPM = int(os.getenv("GROQ_WHISPER_RPM", "20"))
-GROQ_WHISPER_RPD = int(os.getenv("GROQ_WHISPER_RPD", "2000"))
-GROQ_WHISPER_AUDIO_SECONDS_PER_HOUR = int(
-    os.getenv("GROQ_WHISPER_AUDIO_SECONDS_PER_HOUR", "7200")
-)
-GROQ_WHISPER_AUDIO_SECONDS_PER_DAY = int(
-    os.getenv("GROQ_WHISPER_AUDIO_SECONDS_PER_DAY", "28800")
-)
+GROQ_WHISPER_RPM = _get_positive_int_env("GROQ_WHISPER_RPM", 20)
+GROQ_WHISPER_RPD = _get_positive_int_env("GROQ_WHISPER_RPD", 2000)
+GROQ_WHISPER_AUDIO_SECONDS_PER_HOUR = _get_positive_int_env("GROQ_WHISPER_AUDIO_SECONDS_PER_HOUR", 7200)
+GROQ_WHISPER_AUDIO_SECONDS_PER_DAY = _get_positive_int_env("GROQ_WHISPER_AUDIO_SECONDS_PER_DAY", 28800)
 GROQ_QUOTA_SAFETY_MARGIN = float(os.getenv("GROQ_QUOTA_SAFETY_MARGIN", "0.9"))
 
 # Ограничения пользовательских запросов независимы от квот организации Groq.
 # Скользящие 60-секундные лимиты на пользователя; квоты Groq учитываются отдельно.
-REQUEST_GUARD_REQUESTS_PER_MINUTE = int(
-    os.getenv("REQUEST_GUARD_REQUESTS_PER_MINUTE", "100")
-)
-REQUEST_GUARD_TOTAL_RPM = int(os.getenv("REQUEST_GUARD_TOTAL_RPM", "10"))
-REQUEST_GUARD_TEXT_RPM = int(os.getenv("REQUEST_GUARD_TEXT_RPM", "5"))
-REQUEST_GUARD_VOICE_RPM = int(os.getenv("REQUEST_GUARD_VOICE_RPM", "5"))
-REQUEST_GUARD_PHOTO_RPM = int(os.getenv("REQUEST_GUARD_PHOTO_RPM", "3"))
-REQUEST_GUARD_MUSIC_RPM = int(os.getenv("REQUEST_GUARD_MUSIC_RPM", "9"))
+REQUEST_GUARD_REQUESTS_PER_MINUTE = _get_positive_int_env("REQUEST_GUARD_REQUESTS_PER_MINUTE", 100)
+REQUEST_GUARD_TOTAL_RPM = _get_positive_int_env("REQUEST_GUARD_TOTAL_RPM", 10)
+REQUEST_GUARD_TEXT_RPM = _get_positive_int_env("REQUEST_GUARD_TEXT_RPM", 5)
+REQUEST_GUARD_VOICE_RPM = _get_positive_int_env("REQUEST_GUARD_VOICE_RPM", 5)
+REQUEST_GUARD_PHOTO_RPM = _get_positive_int_env("REQUEST_GUARD_PHOTO_RPM", 3)
+REQUEST_GUARD_MUSIC_RPM = _get_positive_int_env("REQUEST_GUARD_MUSIC_RPM", 9)
 # Поиск использует часть общего лимита музыкальных запросов.
-REQUEST_GUARD_MUSIC_SEARCH_RPM = int(os.getenv("REQUEST_GUARD_MUSIC_SEARCH_RPM", "3"))
+REQUEST_GUARD_MUSIC_SEARCH_RPM = _get_positive_int_env("REQUEST_GUARD_MUSIC_SEARCH_RPM", 3)
 REQUEST_GUARD_TOP10_RPM = REQUEST_GUARD_MUSIC_RPM
-REQUEST_GUARD_STICKER_RPM = int(os.getenv("REQUEST_GUARD_STICKER_RPM", "6"))
-REQUEST_GUARD_MIN_INTERVAL_SECONDS = float(
-    os.getenv("REQUEST_GUARD_MIN_INTERVAL_SECONDS", "0.6")
-)
+REQUEST_GUARD_STICKER_RPM = _get_positive_int_env("REQUEST_GUARD_STICKER_RPM", 6)
+REQUEST_GUARD_MIN_INTERVAL_SECONDS = _get_nonnegative_float_env("REQUEST_GUARD_MIN_INTERVAL_SECONDS", 0.6)
 
 
 # Ограничения

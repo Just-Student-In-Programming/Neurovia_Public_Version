@@ -97,6 +97,30 @@ class ModerationRepository:
             now=now,
         )
 
+    def reclassify_activity(
+        self,
+        user_id: int,
+        *,
+        source_action: str,
+        action: str,
+        timestamp: str,
+        limit: int,
+        warning_at: int | None = None,
+        enforce_mute: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Атомарно переносит активность пользователя между категориями."""
+        return self.store.reclassify_activity(
+            user_id,
+            source_action=source_action,
+            action=action,
+            timestamp=timestamp,
+            limit=limit,
+            warning_at=warning_at,
+            enforce_mute=enforce_mute,
+            now=now,
+        )
+
     def list_recent_users(self, *, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
         """Возвращает страницу недавно активных пользователей."""
         return self.store.list_recent_users(limit=limit, offset=offset)

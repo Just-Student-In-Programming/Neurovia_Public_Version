@@ -24,7 +24,6 @@ SYSTEM_REPLY_BUTTONS = frozenset({
 
 def build_main_keyboard(chat_id: int | None = None) -> types.ReplyKeyboardMarkup | types.ReplyKeyboardRemove:
     """Создаёт пользовательскую клавиатуру, скрывая её в административной группе."""
-
     # Telegram group and supergroup IDs are negative. User reply keyboards
     # belong only in private chats; never expose them in group conversations.
     if chat_id is not None and chat_id < 0:

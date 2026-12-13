@@ -596,7 +596,8 @@ class ModerationCoordinator:
             "🕒 Период учёта: 60 секунд"
         )
         defer_until_after_handler(
-            lambda: self.bot.send_message(chat_id or user_id, warning)
+            lambda: self.bot.send_message(chat_id or user_id, warning),
+            preserve_on_rejection=category == "overall",
         )
 
     def _claim_rejection_notice_slot(self, user_id: int, category: str) -> bool:

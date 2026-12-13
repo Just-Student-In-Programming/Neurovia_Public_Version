@@ -38,6 +38,52 @@ def test_console_unknown_command_has_consistent_warning():
 
 
 
+
+def test_relaunch_reuses_live_listener_with_project_working_directory(
+    monkeypatch, tmp_path
+):
+    class BlockingListener:
+        def __init__(self, address, **kwargs):
+            self.address = address
+            self.closed = threading.Event()
+
+        def accept(self):
+            self.closed.wait(5)
+            raise OSError("listener closed")
+
+        def close(self):
+            self.closed.set()
+
+    class FakeProcess:
+        def __init__(self):
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(console_module.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(console_module, "Listener", BlockingListener)
+    monkeypatch.setattr(
+        console_module.subprocess, "CREATE_NEW_CONSOLE", 0, raising=False
+    )
+    processes = [FakeProcess(), FakeProcess()]
+    popen = Mock(side_effect=processes)
+    monkeypatch.setattr(console_module.subprocess, "Popen", popen)
+
+    console = TerminalConsole()
+    assert console.start_external() is True
+    listener = console._listener
+    assert popen.call_args.kwargs["cwd"] == str(console_module.config.BASE_DIR)
+
+    processes[0].returncode = 0
+    assert console.start_external() is True
+    assert console._listener is listener
+    assert popen.call_count == 2
+    assert popen.call_args.kwargs["cwd"] == str(console_module.config.BASE_DIR)
+    console.stop()
+
+
 def test_stop_closes_active_client_connection_and_joins_server_thread():
     class BlockingConnection:
         def __init__(self):
@@ -87,7 +133,9 @@ def test_stop_closes_active_client_connection_and_joins_server_thread():
     assert console._thread is None
 
 
-def test_start_after_stop_creates_a_fresh_listener_and_auth_environment(monkeypatch):
+def test_start_after_stop_creates_a_fresh_listener_and_auth_environment(
+    monkeypatch, tmp_path
+):
     class BlockingListener:
         def __init__(self, address, **kwargs):
             self.address = address
@@ -115,6 +163,7 @@ def test_start_after_stop_creates_a_fresh_listener_and_auth_environment(monkeypa
         listeners.append(listener)
         return listener
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(console_module.platform, "system", lambda: "Windows")
     monkeypatch.setattr(console_module, "Listener", make_listener)
     monkeypatch.setattr(
@@ -127,6 +176,7 @@ def test_start_after_stop_creates_a_fresh_listener_and_auth_environment(monkeypa
     assert console.start_external() is True
     first_environment = dict(console._environment)
     first_thread = console._thread
+    assert popen.call_args.kwargs["cwd"] == str(console_module.config.BASE_DIR)
 
     processes[0].returncode = 0
     console.stop()
@@ -138,6 +188,7 @@ def test_start_after_stop_creates_a_fresh_listener_and_auth_environment(monkeypa
     assert listeners[0] is not listeners[1]
     assert listeners[0].address != listeners[1].address
     assert console._environment != first_environment
+    assert popen.call_args.kwargs["cwd"] == str(console_module.config.BASE_DIR)
 
     console.stop()
     assert popen.call_count == 2

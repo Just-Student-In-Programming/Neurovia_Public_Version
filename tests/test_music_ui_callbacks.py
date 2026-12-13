@@ -997,3 +997,31 @@ def test_system_reply_button_closes_awaiting_clue_window(monkeypatch):
     assert handle_refinement(
         chat_id, "Пошлая Молли", actor_id=user_id
     ) is False
+
+
+
+def test_music_ui_screen_expires_after_inactivity(monkeypatch):
+    chat_id = -100123
+    clock = {"now": 100.0}
+    monkeypatch.setattr(music_handlers.time, "monotonic", lambda: clock["now"])
+    bot, _pending, show_menu, _handle_callback, _register_music = make_environment()
+
+    show_menu(make_message(chat_id, 111))
+    expired_message_id = bot.sent[-1][3].message_id
+
+    clock["now"] += music_handlers.MUSIC_UI_TTL_SECONDS + 1
+    show_menu(make_message(chat_id, 222))
+
+    assert (chat_id, expired_message_id) in bot.deleted
+
+
+def test_music_ui_screen_cache_evicts_oldest_entry_when_full(monkeypatch):
+    monkeypatch.setattr(music_handlers, "MAX_MUSIC_UI_SCREENS", 2)
+    bot, _pending, show_menu, _handle_callback, _register_music = make_environment()
+
+    show_menu(make_message(-100123, 111))
+    oldest_message_id = bot.sent[-1][3].message_id
+    show_menu(make_message(-100123, 222))
+    show_menu(make_message(-100123, 333))
+
+    assert (-100123, oldest_message_id) in bot.deleted

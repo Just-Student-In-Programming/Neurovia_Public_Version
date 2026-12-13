@@ -24,7 +24,6 @@ user_logger = logging.getLogger("neurovia.user")
 
 def _user_label(user) -> str:
     """Формирует описание пользователя с доступными данными Telegram."""
-
     if user is None:
         return "Неизвестный пользователь"
 
@@ -211,9 +210,10 @@ def register_user_handlers(
 
         try:
             recent_jokes = [
-                item["content"]
+                item["content"][:200]
                 for item in ai_service.history.get(chat_id)
                 if item.get("role") == "assistant"
+                and isinstance(item.get("content"), str)
             ][-3:]
 
         except Exception:

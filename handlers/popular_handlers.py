@@ -45,7 +45,6 @@ def register_popular_handlers(
     music_pending=None,
 ) -> Callable[..., bool]:
     """Регистрирует поиск популярных песен и возвращает остановку worker-потоков."""
-
     service = artist_service or ArtistPopularTracksService()
     waiting_for_artist: set[tuple[int, int]] = set()
     chat_results: dict[tuple[int, int], PopularArtistResult] = {}

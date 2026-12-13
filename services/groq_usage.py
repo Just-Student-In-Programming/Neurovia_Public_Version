@@ -150,6 +150,33 @@ def _status_code(exc: Exception) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _is_definite_pre_inference_failure(
+    exc: Exception,
+    *,
+    allow_local_validation: bool = True,
+) -> bool:
+    """Return whether an error proves the provider did not run an inference."""
+    status_code = _status_code(exc)
+    if status_code is not None:
+        # 408/425 can have an ambiguous processing outcome; 429 has its own
+        # cooldown path. Server errors are deliberately kept as unknown.
+        return 400 <= status_code < 500 and status_code not in {408, 425, 429, 499}
+    # Non-raw SDK calls can fail while validating/serializing arguments.
+    # Raw-response parsing happens after HTTP success, so local-looking parse
+    # errors must remain charged as an unknown provider outcome.
+    return allow_local_validation and isinstance(exc, (TypeError, ValueError))
+
+
+def _release_failed_reservation(
+    quota_manager: GroqQuotaManager,
+    reservation_id: str,
+) -> None:
+    try:
+        quota_manager.release_reservation(reservation_id)
+    except Exception:
+        logger.exception("Не удалось освободить резерв Groq после подтверждённого отказа.")
+
+
 def _retry_after(exc: Exception) -> float | None:
     headers = getattr(getattr(exc, "response", None), "headers", None)
     try:
@@ -356,12 +383,23 @@ def chat_completion(client, *, track_latency: bool = True, **kwargs):
             completion_budget,
         )
     started_at = time.perf_counter()
+    raw_parse_failed = False
 
     try:
         quota_manager.mark_dispatched(reservation_id)
+    except Exception as exc:
+        _release_failed_reservation(quota_manager, reservation_id)
+        _record_error(model, exc)
+        raise
+
+    try:
         if is_groq_sdk and raw_endpoint is not None:
             raw = raw_endpoint.create(**kwargs)
-            response = raw.parse()
+            try:
+                response = raw.parse()
+            except Exception:
+                raw_parse_failed = True
+                raise
             headers = getattr(raw, "headers", None)
         else:
             response = endpoint.create(**kwargs)
@@ -385,6 +423,11 @@ def chat_completion(client, *, track_latency: bool = True, **kwargs):
                     getattr(getattr(exc, "response", None), "headers", None),
                     reservation_id=reservation_id,
                 )
+            elif _is_definite_pre_inference_failure(
+                exc,
+                allow_local_validation=not raw_parse_failed,
+            ):
+                quota_manager.release_reservation(reservation_id)
             else:
                 quota_manager.mark_uncertain(reservation_id)
         except Exception:
@@ -433,12 +476,23 @@ def audio_transcription(
         _notify_quota_exceeded(exc, source="local", quota_manager=quota_manager)
         raise
     started_at = time.perf_counter()
+    raw_parse_failed = False
 
     try:
         quota_manager.mark_dispatched(reservation_id)
+    except Exception as exc:
+        _release_failed_reservation(quota_manager, reservation_id)
+        _record_error(model, exc)
+        raise
+
+    try:
         if is_groq_sdk and raw_endpoint is not None:
             raw = raw_endpoint.create(**kwargs)
-            response = raw.parse()
+            try:
+                response = raw.parse()
+            except Exception:
+                raw_parse_failed = True
+                raise
             headers = getattr(raw, "headers", None)
         else:
             response = endpoint.create(**kwargs)
@@ -462,6 +516,11 @@ def audio_transcription(
                     getattr(getattr(exc, "response", None), "headers", None),
                     reservation_id=reservation_id,
                 )
+            elif _is_definite_pre_inference_failure(
+                exc,
+                allow_local_validation=not raw_parse_failed,
+            ):
+                quota_manager.release_reservation(reservation_id)
             else:
                 quota_manager.mark_uncertain(reservation_id)
         except Exception:

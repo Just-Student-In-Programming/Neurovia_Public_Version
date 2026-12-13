@@ -96,23 +96,53 @@ def _needs_parentheses(value: str) -> bool:
 
 
 def _strip_math_dollar_delimiters(text: str) -> str:
-    """Remove paired math-dollar delimiters without deleting currency signs."""
-    text = re.sub(r"\$\$(.*?)\$\$", lambda match: match.group(1), text, flags=re.DOTALL)
-
-    def replace_inline(match: re.Match[str]) -> str:
-        expression = match.group(1).strip()
-        is_math = (
-            bool(re.search(r"[\\^_=+*/<>≤≥]", expression))
-            or bool(re.fullmatch(r"[A-Za-zА-Яа-яЁё][\w^_{}]*", expression))
-        )
-        return expression if is_math else match.group(0)
-
-    return re.sub(
-        r"(?<!\$)\$(?!\$)(.+?)(?<!\$)\$(?!\$)",
-        replace_inline,
+    """Remove paired math-dollar delimiters without consuming currency text."""
+    text = re.sub(
+        r"\$\$(.*?)\$\$",
+        lambda match: match.group(1),
         text,
         flags=re.DOTALL,
     )
+
+    def is_math_expression(expression: str) -> bool:
+        expression = expression.strip()
+        if not expression:
+            return False
+        words = re.findall(r"[A-Za-zА-Яа-яЁё]+", expression)
+        if len(words) > 1:
+            return False
+        return (
+            bool(re.search(r"[\\^_=+*/<>≤≥]", expression))
+            or bool(re.fullmatch(r"[A-Za-zА-Яа-яЁё][\w^_{}]*", expression))
+        )
+
+    result: list[str] = []
+    cursor = 0
+    while cursor < len(text):
+        opening = text.find("$", cursor)
+        if opening < 0:
+            result.append(text[cursor:])
+            break
+        result.append(text[cursor:opening])
+        search_from = opening + 1
+        matched = False
+        while True:
+            closing = text.find("$", search_from)
+            if closing < 0:
+                break
+            expression = text[opening + 1:closing]
+            if is_math_expression(expression):
+                result.append(expression)
+                cursor = closing + 1
+                matched = True
+                break
+            search_from = closing + 1
+
+        if not matched:
+            result.append("$")
+            cursor = opening + 1
+
+    return "".join(result)
 
 def _format_latex(text: str) -> str:
     """Translate common LaTeX commands without changing the calculation."""
@@ -310,7 +340,13 @@ def _split_chained_equalities(text: str) -> str:
                 if previous not in "<>=!" and following != "=":
                     positions.append(index)
 
-        if len(positions) < 2 or re.search(r",\s+[A-Za-zА-Яа-яЁёΔα-ωΑ-Ω][\w₀-₉⁰-⁹]*\s*=", body):
+        if (
+            len(positions) < 2
+            or re.search(
+                r"(?:,|;)\s*[A-Za-zА-Яа-яЁёΔα-ωΑ-Ω][\w₀-₉⁰-⁹]*\s*=",
+                body,
+            )
+        ):
             output.append(line)
             continue
 

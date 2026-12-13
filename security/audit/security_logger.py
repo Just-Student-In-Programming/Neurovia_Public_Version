@@ -44,7 +44,6 @@ class SecurityLogger:
         metadata: dict[str, Any] | None = None,
     ) -> str:
         """Добавляет проверенное событие и возвращает его уникальный идентификатор."""
-
         category = category.upper()
         severity = severity.upper()
         outcome = outcome.upper()
@@ -176,7 +175,6 @@ class SecurityLogger:
     @classmethod
     def _sanitize_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
         """Ограничивает объём метаданных и отклоняет поля, которые могут содержать секреты или содержимое сообщений."""
-
         forbidden_exact = {
             "text", "message", "body", "content", "password",
             "secret", "api_key", "authorization", "credential",

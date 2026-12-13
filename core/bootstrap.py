@@ -127,6 +127,22 @@ def _check_external_programs() -> None:
         )
 
 
+def _admit_update(
+    update,
+    subscription_handlers,
+    moderation_coordinator,
+    request_guard,
+) -> bool:
+    """Applies maintenance precedence before subscription and moderation admission."""
+    if get_maintenance_state()["enabled"]:
+        return True
+    if not subscription_handlers.admit_update(update):
+        return False
+    if getattr(update, "data", None) == "nvsub:check":
+        return True
+    return moderation_coordinator.admit_update(update, request_guard)
+
+
 def create_application() -> Application:
     """Создаёт Telegram-бота, прикладные сервисы и связывает их."""
     lifecycle_credentials = extract_lifecycle_credentials()
@@ -190,7 +206,6 @@ def create_application() -> Application:
         moderation_coordinator = ModerationCoordinator(bot, moderation_repository)
         subscription_service = SubscriptionService(bot.get_chat_member)
         subscription_handlers = SubscriptionHandlers(bot, subscription_service)
-        subscription_handlers.register_handlers()
 
         def filter_before_admission(update) -> bool:
             """Отсекает Silent Chat до подписки, модерации и учёта запросов."""
@@ -270,16 +285,18 @@ def create_application() -> Application:
             },
             exempt_user_ids=config.ADMIN_IDS,
             activity_recorder=moderation_repository.record_activity,
+            activity_reclassifier=moderation_repository.reclassify_activity,
             min_interval_seconds=config.REQUEST_GUARD_MIN_INTERVAL_SECONDS,
             on_rejection=audit_request_rejection,
             on_limit_warning=moderation_coordinator.handle_limit_warning,
         )
         def admit_update(update) -> bool:
-            if not subscription_handlers.admit_update(update):
-                return False
-            if getattr(update, "data", None) == "nvsub:check":
-                return True
-            return moderation_coordinator.admit_update(update, request_guard)
+            return _admit_update(
+                update,
+                subscription_handlers,
+                moderation_coordinator,
+                request_guard,
+            )
 
         set_update_admission_handler(admit_update)
 
@@ -297,6 +314,8 @@ def create_application() -> Application:
             terminal_console=terminal_console,
             subscription_handlers=subscription_handlers,
         )
+        # Register after the shared gate so nvsub:check cannot resume access during maintenance.
+        subscription_handlers.register_handlers()
 
         application = Application(
             bot=bot,
@@ -308,6 +327,7 @@ def create_application() -> Application:
             ai_service=ai_service,
             sqlite_maintenance=run_default_sqlite_maintenance,
             is_user_blocked=moderation_repository.is_user_blocked,
+            user_repository=user_repository,
         )
 
         set_quota_alert_callback(notify_quota_admins)

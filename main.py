@@ -27,7 +27,6 @@ def create_application():
 
 def main() -> None:
     """Создаёт и запускает Neurovia с обработкой ошибок конфигурации и запуска."""
-
     # Configure a minimal fallback before importing application modules:
     # config.py validates required environment variables during import.
     logging.basicConfig(

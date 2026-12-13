@@ -69,6 +69,13 @@ def normalize_music_text(text: str) -> str:
 def clean_music_clue(text: str) -> str:
     """Remove chat commands and correction wording, keeping the lyric clue."""
     clue = (text or "").strip()
+    # Remove a bot-generated Shazam/search label when users copy its result.
+    clue = re.sub(
+        r"^\s*(?:🎵\s*)?наш[её]л\s*:\s*",
+        "",
+        clue,
+        flags=re.IGNORECASE,
+    )
 
     # Remove conversational correction wording before the actual clue.
     clue = re.sub(

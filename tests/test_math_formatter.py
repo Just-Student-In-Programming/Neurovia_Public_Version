@@ -64,6 +64,17 @@ def test_removes_inline_math_dollar_delimiters():
 
 
 
+
+def test_currency_text_before_inline_math_does_not_consume_math_delimiter():
+    source = "Цена $100, а формула $x = 2$ и доход $500"
+    assert format_math_response(source) == "Цена $100, а формула x = 2 и доход $500"
+
+
+def test_does_not_split_independent_assignments_separated_by_semicolons():
+    source = "x = 5; y = 10; z = 15"
+    assert format_math_response(source) == source
+
+
 def test_math_tutor_prompt_explicitly_forbids_latex_output():
     from prompts.roles import ROLE_PROMPTS
 

@@ -103,7 +103,11 @@ def test_lifecycle_client_does_nothing_without_manager_environment():
 
 
 def test_lifecycle_client_applies_maintenance_mode_and_acknowledges_it():
-    connection = FakeConnection([{"action": "maintenance", "enabled": True}, EOFError()])
+    connection = FakeConnection([{
+        "action": "maintenance",
+        "request_id": "maintenance-request-1",
+        "enabled": True,
+    }, EOFError()])
     changed = []
     client = LifecycleClient(
         shutdown_callback=lambda: None,
@@ -121,7 +125,12 @@ def test_lifecycle_client_applies_maintenance_mode_and_acknowledges_it():
 
     assert changed == [True]
     assert connection.sent[0]["type"] == "ready"
-    assert connection.sent[1] == {"type": "maintenance_ack", "enabled": True, "success": True}
+    assert connection.sent[1] == {
+        "type": "maintenance_ack",
+        "request_id": "maintenance-request-1",
+        "enabled": True,
+        "success": True,
+    }
 
 
 

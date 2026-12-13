@@ -324,6 +324,23 @@ class AIService:
             return format_math_response(cleaned)
         return cleaned
 
+    @staticmethod
+    def _is_model_refusal(text: str) -> bool:
+        """Detect common English safety refusals returned instead of an answer."""
+        normalized = re.sub(
+            r"\s+",
+            " ",
+            text.casefold().replace("’", "'").replace("‘", "'"),
+        )
+        refusal_markers = (
+            "i'm sorry, but i can't continue",
+            "i'm sorry, but i cannot",
+            "i cannot fulfill this request",
+            "i can't help with that request",
+            "i cannot help with that request",
+        )
+        return any(marker in normalized for marker in refusal_markers)
+
     @classmethod
     def _normalize_history_message(cls, message: dict) -> dict:
         """Normalize assistant history before it is included in the model context."""
@@ -342,6 +359,7 @@ class AIService:
         actor_id: int | None = None,
         actor_name: str | None = None,
         request_type: str = "text",
+        routing_context: str | None = None,
     ) -> AIResult:
         """Сериализует обработку сообщений одного чата, сохраняя параллелизм между чатами."""
         with self._chat_locks_guard:
@@ -361,6 +379,7 @@ class AIService:
                     actor_id=actor_id,
                     actor_name=actor_name,
                     request_type=request_type,
+                    routing_context=routing_context,
                 )
         finally:
             with self._chat_locks_guard:
@@ -477,6 +496,7 @@ class AIService:
         actor_id: int | None = None,
         actor_name: str | None = None,
         request_type: str = "text",
+        routing_context: str | None = None,
     ) -> AIResult:
         """Маршрутизирует сообщение и генерирует ответ для одного чата."""
         if not isinstance(user_text, str) or not user_text.strip():
@@ -545,6 +565,51 @@ class AIService:
         routing_ms = (time.perf_counter() - stage_started) * 1000
 
         if detected_role == "music_downloader":
+            if RoleRouter.is_bare_music_lookup(user_text):
+                music_query = ""
+                if isinstance(routing_context, str):
+                    candidate = routing_context.strip()
+                    if self._is_usable_music_context(candidate):
+                        music_query = candidate
+                if not music_query and last_song:
+                    music_query = f"{last_song.get('artist', '')} {last_song.get('title', '')}".strip()
+                if not music_query:
+                    for item in reversed(routing_messages):
+                        if item.get("role") != "user":
+                            continue
+                        candidate = self._normalize_history_message(item).get("content", "")
+                        if (
+                            isinstance(candidate, str)
+                            and not RoleRouter.is_bare_music_lookup(candidate)
+                            and self._is_usable_music_context(candidate)
+                        ):
+                            music_query = candidate.strip()
+                            break
+                if not music_query:
+                    logger.info(
+                        "ai.routing.completed | action=reply role=music_downloader "
+                        "reason=missing_music_context total_ms=%.1f",
+                        (time.perf_counter() - request_started) * 1000,
+                    )
+                    return AIResult(
+                        action="reply",
+                        text=(
+                            "Пришли строчку из песни, название или голосовое "
+                            "с фрагментом трека — попробую найти."
+                        ),
+                        role="music_downloader",
+                    )
+                logger.info(
+                    "ai.routing.completed | action=music_search role=music_downloader "
+                    "source=bare_lookup_context total_ms=%.1f",
+                    (time.perf_counter() - request_started) * 1000,
+                )
+                return AIResult(
+                    action="music_search",
+                    query=music_query,
+                    role=detected_role,
+                )
+
             reference_words = re.search(
                 r"\b(её|ее|эту|этот|этого|его|этой)\b",
                 user_text.lower(),
@@ -627,7 +692,13 @@ class AIService:
         # not persisted until a successful reply is ready.
         current_content = user_text
         if isinstance(actor_name, str) and actor_name.strip():
-            current_content = f"[{actor_name.strip()[:64]}]: {user_text}"
+            current_content = f"[{actor_name.strip()[:64]}]: {current_content}"
+        if request_type == "voice":
+            current_content = (
+                "[Голосовое сообщение — автоматическая расшифровка Whisper; "
+                "может содержать текст песни, цитату или неточности распознавания]: "
+                f"{current_content}"
+            )
         messages.append({"role": "user", "content": current_content})
 
         temperature = 0.7
@@ -653,6 +724,18 @@ class AIService:
         ai_reply = response.choices[0].message.content
         if not ai_reply or not ai_reply.strip():
             ai_reply = "Чёт я подвис, повтори."
+        elif self._is_model_refusal(ai_reply):
+            if request_type == "voice":
+                ai_reply = (
+                    "Не смог обработать этот фрагмент как обычный диалог. "
+                    "Если это была песня — напиши «найти песню», и я поищу её "
+                    "по распознанному тексту."
+                )
+            else:
+                ai_reply = (
+                    "Не могу ответить на этот запрос в таком виде. "
+                    "Переформулируй или уточни задачу."
+                )
 
         ai_reply = self._postprocess_response(ai_reply, detected_role)
 
@@ -687,6 +770,26 @@ class AIService:
             action="reply",
             text=ai_reply,
             role=detected_role,
+        )
+
+    @staticmethod
+    def _is_usable_music_context(text: str) -> bool:
+        """Reject empty, command-like, and trivial history as a music clue."""
+        value = text.strip()
+        if len(value) < 8 or value.startswith("/"):
+            return False
+        words = re.findall(r"[^\W_]+", value, re.UNICODE)
+        if len(words) < 2:
+            return False
+        lowered = value.casefold()
+        if re.match(
+            r"^(?:скачай|скачать|пришли|скинь|отправь|найди|поищи|дай|отмена|назад)\b",
+            lowered,
+        ):
+            return False
+        return not re.fullmatch(
+            r"(?:привет|здравствуй|спасибо|ок|окей|ладно|понятно|хорошо)[!.?, ]*",
+            lowered,
         )
 
     @staticmethod

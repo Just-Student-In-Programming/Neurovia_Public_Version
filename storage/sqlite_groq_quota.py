@@ -650,6 +650,18 @@ class SQLiteGroqQuotaStore:
         finally:
             connection.close()
 
+    def release_reservation(self, reservation_id: str) -> None:
+        """Удаляет резерв, для которого подтверждено отсутствие инференса у провайдера."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute(
+                    "DELETE FROM groq_quota_reservations WHERE reservation_id = ? AND status = 'reserved'",
+                    (reservation_id,),
+                )
+        finally:
+            connection.close()
+
     @staticmethod
     def _seconds_to_midnight(now: float) -> float:
         return SQLiteGroqQuotaStore._day_start(now) + 24 * 60 * 60 - now

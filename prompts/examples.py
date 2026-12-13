@@ -1,3 +1,5 @@
+"""Optional fixed style examples and their prompt instruction."""
+
 # Пока не добавляем фиксированные диалоги: они могут провоцировать
 # модель повторять одни и те же фразы вместо реакции на контекст.
 STYLE_EXAMPLES = []

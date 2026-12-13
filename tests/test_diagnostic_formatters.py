@@ -67,6 +67,20 @@ def test_ai_diagnostics_shows_latest_response_time_and_duration(monkeypatch):
     assert "Последний ответ Groq: <code>19:17:18</code>" in rendered
     assert "время выполнения: <code>525 мс</code>" in rendered
 
+
+def test_ai_diagnostics_explains_admin_token_accounting_scope():
+    lines = build_ai_diagnostics_lines({
+        "today": {"tokens": 100},
+        "user_stats_exclude_admins": True,
+    })
+
+    assert any(
+        "Общий расход включает администраторов" in line
+        and "пользовательская разбивка исключает их" in line
+        for line in lines
+    )
+
+
 def test_diagnostic_report_uses_consistent_blockquotes():
     rendered = render_diagnostic_report(
         "TEST REPORT",

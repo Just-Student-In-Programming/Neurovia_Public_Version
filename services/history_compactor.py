@@ -144,7 +144,17 @@ class HistoryCompactor:
                 content = str(item.get("content", ""))
                 author_name = str(item.get("author_name") or "").strip()[:64]
                 speaker = f"[{author_name}] " if author_name and role == "user" else ""
-                line = f"{speaker}{role}: {content}"
+                prefix = f"{speaker}{role}: "
+                # Reserve enough transcript space for the minimum batch. A single
+                # oversized archive row must not permanently block later rows.
+                max_line_size = (
+                    self.MAX_TRANSCRIPT_CHARS - self.MIN_ARCHIVE_MESSAGES
+                ) // self.MIN_ARCHIVE_MESSAGES
+                line = prefix + content
+                if len(line) > max_line_size:
+                    marker = " …[message truncated]"
+                    content_budget = max(0, max_line_size - len(prefix) - len(marker))
+                    line = prefix + content[:content_budget] + marker
                 added_size = len(line) + 1
                 if transcript_size + added_size > self.MAX_TRANSCRIPT_CHARS:
                     break

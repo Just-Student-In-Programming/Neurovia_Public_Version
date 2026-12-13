@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from pathlib import Path
 from typing import IO
+
+
+logger = logging.getLogger(__name__)
 
 
 _local_locks_guard = threading.Lock()
@@ -64,17 +68,32 @@ class SingleInstanceLock:
             self._locked = False
             return
         try:
-            stream.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                logger.warning(
+                    "single_instance.unlock_failed | path=%s",
+                    self.path,
+                    exc_info=True,
+                )
         finally:
-            stream.close()
-            self._locked = False
-            self._local_lock.release()
+            try:
+                stream.close()
+            except OSError:
+                logger.warning(
+                    "single_instance.close_failed | path=%s",
+                    self.path,
+                    exc_info=True,
+                )
+            finally:
+                self._locked = False
+                self._local_lock.release()
 
     def __enter__(self) -> bool:
         return self.acquire()
