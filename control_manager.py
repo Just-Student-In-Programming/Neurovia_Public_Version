@@ -215,35 +215,52 @@ class ControlManager:
             == self.settings.admin_chat_id
         )
 
+    def _reset_wipe_state(self) -> None:
+        """Release lifecycle and wipe guards after a failed or cancelled launch."""
+        with self._operation_lock:
+            if self._active_operation == "wipe":
+                self._active_operation = None
+            with self._wipe_lock:
+                self._wipe_in_progress = False
+
     def request_wipe(self, message) -> None:
         """Start the owner's time-limited confirmation flow for emergency data cleanup."""
         if not self._is_owner(message):
             self.bot.reply_to(message, "Нет доступа.")
             return
-        with self._wipe_lock:
-            if self._wipe_in_progress:
-                already_in_progress = True
-                token = None
-            else:
-                already_in_progress = False
-                token = secrets.token_hex(4)
-                self._wipe_confirmation = (token, time.monotonic() + 30.0)
+        with self._operation_lock:
+            active_operation = self._active_operation
+            with self._wipe_lock:
+                already_in_progress = self._wipe_in_progress
+                if not already_in_progress and active_operation is None:
+                    token = secrets.token_hex(4)
+                    self._wipe_confirmation = (token, time.monotonic() + 30.0)
+                else:
+                    token = None
         if already_in_progress:
             self.bot.reply_to(message, "⏳ Очистка уже выполняется.")
+            return
+        if active_operation is not None:
+            self.bot.reply_to(
+                message,
+                "⏳ Выполняется операция управления. Дождись её завершения и повтори /wipe.",
+            )
             return
         self.bot.reply_to(
             message,
             "☢️ <b>NEUROVIA · PROTOCOL ZERO</b>\n"
             "⚠️ <b>ПОДТВЕРЖДЕНИЕ ЭКСТРЕННОЙ ОЧИСТКИ</b>\n\n"
             "<b>Будут безвозвратно удалены:</b>\n"
-            "• основная база данных Neurovia;\n"
-            "• музыкальный SQLite-кэш и его служебные файлы;\n"
+            "• базы данных Neurovia и SQLite-кэши со служебными файлами;\n"
+            "• архив ежедневных JSON-отчётов в <code>storage/reports</code>;\n"
+            "• временные медиафайлы в <code>temp</code>;\n"
             "• все файлы журналов в каталоге <code>logs</code>.\n\n"
             "<b>Порядок выполнения:</b>\n"
             "1. Штатная остановка Neurovia и Control Manager.\n"
-            "2. Перезапись и удаление выбранных файлов.\n"
+            "2. Перезапись и удаление выбранных runtime-файлов.\n"
             "3. Создание нового журнала и отправка итогового отчёта.\n\n"
-            "Операция необратима. Основной бот автоматически не запустится.\n\n"
+            "Файл конфигурации .env сохраняется. Операция необратима; основной бот автоматически не запустится.\n"
+            "Системные переменные окружения, резервные копии и внешние хранилища не затрагиваются.\n\n"
             f"Код действует 30 секунд. Для подтверждения отправь:\n"
             f"<code>/wipe_confirm {token}</code>",
             parse_mode="HTML",
@@ -255,34 +272,47 @@ class ControlManager:
             self.bot.reply_to(message, "Нет доступа.")
             return
         parts = (getattr(message, "text", "") or "").split()
-        with self._wipe_lock:
-            pending = self._wipe_confirmation
-            valid = bool(
-                pending
-                and len(parts) == 2
-                and secrets.compare_digest(parts[1], pending[0])
-                and time.monotonic() <= pending[1]
+        with self._operation_lock:
+            active_operation = self._active_operation
+            if active_operation is None:
+                with self._wipe_lock:
+                    pending = self._wipe_confirmation
+                    valid = bool(
+                        pending
+                        and len(parts) == 2
+                        and secrets.compare_digest(parts[1], pending[0])
+                        and time.monotonic() <= pending[1]
+                    )
+                    if valid:
+                        self._wipe_confirmation = None
+                        self._wipe_in_progress = True
+                        self._active_operation = "wipe"
+                    elif pending and time.monotonic() > pending[1]:
+                        self._wipe_confirmation = None
+            else:
+                valid = False
+        if active_operation is not None:
+            self.bot.reply_to(
+                message,
+                "⏳ Выполняется операция управления. Подтверждение не использовано; "
+                "повтори его после завершения операции.",
             )
-            if valid:
-                self._wipe_confirmation = None
-                self._wipe_in_progress = True
-            elif pending and time.monotonic() > pending[1]:
-                self._wipe_confirmation = None
+            return
         if not valid:
             self.bot.reply_to(message, "❌ Неверный или устаревший код подтверждения.")
             return
 
         # Process shutdown can take up to the supervisor timeout. Keep the
         # Telegram polling handler responsive and perform lifecycle work off-thread.
-        self.bot.reply_to(
-            message,
-            "☢️ <b>PROTOCOL ZERO · ПОДТВЕРЖДЕНО</b>\n\n"
-            "⏳ Подготавливаю очистку. Neurovia будет остановлена штатно; "
-            "после этого откроется отдельная консоль процесса удаления. "
-            "До завершения остановки файлы не затрагиваются.",
-            parse_mode="HTML",
-        )
         try:
+            self.bot.reply_to(
+                message,
+                "☢️ <b>PROTOCOL ZERO · ПОДТВЕРЖДЕНО</b>\n\n"
+                "⏳ Подготавливаю очистку. Neurovia будет остановлена штатно; "
+                "после этого откроется отдельная консоль процесса удаления. "
+                "До завершения остановки файлы не затрагиваются.",
+                parse_mode="HTML",
+            )
             worker = threading.Thread(
                 target=self._run_wipe_shutdown,
                 args=(message,),
@@ -291,10 +321,12 @@ class ControlManager:
             )
             worker.start()
         except Exception:
-            with self._wipe_lock:
-                self._wipe_in_progress = False
+            self._reset_wipe_state()
             logger.exception("Could not start asynchronous wipe launcher.")
-            self.bot.reply_to(message, "❌ Не удалось запустить подготовку очистки.")
+            try:
+                self.bot.reply_to(message, "❌ Не удалось запустить подготовку очистки.")
+            except Exception:
+                logger.exception("Could not report wipe launcher startup failure.")
 
     def _run_wipe_shutdown(self, message) -> None:
         operation_started = time.perf_counter()
@@ -306,7 +338,7 @@ class ControlManager:
             main_pid = state.get("pid")
             main_pid = int(main_pid) if main_pid else 0
             flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            subprocess.Popen(
+            cleanup_process = subprocess.Popen(
                 [
                     str(self.settings.python_executable),
                     "-m",
@@ -331,8 +363,7 @@ class ControlManager:
             )
         except Exception:
             logger.exception("Could not start the detached panic-cleanup console.")
-            with self._wipe_lock:
-                self._wipe_in_progress = False
+            self._reset_wipe_state()
             try:
                 self.bot.reply_to(
                     message,
@@ -366,9 +397,38 @@ class ControlManager:
             try:
                 cancel_file.write_text("cancelled", encoding="utf-8")
             except OSError:
-                logger.exception("Could not signal cleanup worker cancellation.")
-            with self._wipe_lock:
-                self._wipe_in_progress = False
+                logger.exception(
+                    "Could not signal cleanup worker cancellation; terminating worker."
+                )
+                try:
+                    cleanup_process.terminate()
+                except Exception:
+                    logger.exception("Could not terminate cleanup worker; trying wait/kill.")
+                try:
+                    cleanup_process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        cleanup_process.kill()
+                    except Exception:
+                        logger.exception("Could not kill cleanup worker.")
+                    try:
+                        cleanup_process.wait(timeout=5)
+                    except Exception:
+                        logger.critical(
+                            "Cleanup worker may still be alive after cancellation failure.",
+                            exc_info=True,
+                        )
+                except Exception:
+                    logger.exception("Could not confirm cleanup worker termination.")
+                    try:
+                        cleanup_process.kill()
+                        cleanup_process.wait(timeout=5)
+                    except Exception:
+                        logger.critical(
+                            "Cleanup worker may still be alive after cancellation failure.",
+                            exc_info=True,
+                        )
+            self._reset_wipe_state()
             try:
                 self.bot.reply_to(
                     message,

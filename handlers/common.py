@@ -610,7 +610,15 @@ def process_ai_message(
                 except Exception:
                     logger.exception("Не удалось корректно остановить typing-поток.")
         try:
-            get_runtime_metrics().record_request(status, actor_id if actor_id else abs(chat_id))
+            feature_name = {
+                "text": "chat",
+                "sticker": "photo",
+            }.get(request_type, request_type)
+            get_runtime_metrics().record_request(
+                status,
+                actor_id if actor_id else abs(chat_id),
+                feature=feature_name,
+            )
         except Exception:
             logger.exception("Не удалось сохранить метрики AI-запроса.")
         if user_context_token is not None:

@@ -477,7 +477,7 @@ def test_retention_prunes_old_operational_rows_but_preserves_audit_history(tmp_p
 
     deleted = store.prune_retention(now=now)
 
-    assert deleted == {"user_events": 1, "attempts": 1}
+    assert deleted == {"user_events": 1, "attempts": 1, "daily_stats": 1}
     with store._connection() as connection:
         events = connection.execute(
             "SELECT event_key FROM moderation_user_events WHERE user_id = ?",
@@ -512,3 +512,40 @@ def test_retention_prunes_old_operational_rows_but_preserves_audit_history(tmp_p
     assert episodes == 1
     assert "idx_moderation_user_events_time" in event_indexes
     assert "idx_moderation_attempts_time" in attempt_indexes
+
+
+def test_daily_moderation_counters_record_mutes_blocks_and_rejections(tmp_path):
+    """Daily moderation counters reflect real state changes and rejection events."""
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 12, 20, 30, tzinfo=timezone.utc)
+
+    for index in range(10):
+        result = store.record_incoming_attempt(
+            321,
+            attempt_key=f"message:{index}",
+            now=now,
+        )
+    assert result["status"] == "short_muted"
+
+    store.record_rejection(
+        654,
+        category="text",
+        reason="rate_limit",
+        now=now,
+    )
+    store.set_blocked(987, True, admin_id=1, now=now)
+    store.set_blocked(987, True, admin_id=1, now=now)
+
+    with store._connection() as connection:
+        row = connection.execute(
+            """
+            SELECT mutes, blocks, spam_rejections
+            FROM moderation_daily_stats WHERE day = ?
+            """,
+            ("2026-12-12",),
+        ).fetchone()
+    assert dict(row) == {
+        "mutes": 1,
+        "blocks": 1,
+        "spam_rejections": 1,
+    }

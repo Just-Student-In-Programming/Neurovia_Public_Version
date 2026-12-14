@@ -19,7 +19,11 @@ from handlers.common import (
     send_request_guard_notice,
 )
 from services.groq_usage import GroqQuotaExceeded, audio_transcription, chat_completion
-from services.runtime_metrics import reset_current_user, set_current_user
+from services.runtime_metrics import (
+    get_runtime_metrics,
+    reset_current_user,
+    set_current_user,
+)
 
 logger = logging.getLogger(__name__)
 user_logger = logging.getLogger("neurovia.user")
@@ -29,6 +33,21 @@ MAX_MEDIA_DOWNLOAD_BYTES = 20 * 1024 * 1024
 # Keep decoded images bounded as well: compressed files can expand dramatically.
 MAX_IMAGE_PIXELS = 25_000_000
 MEDIA_AI_TIMEOUT_SECONDS = 30.0
+
+
+def _record_media_feature(feature: str, *, is_error: bool, user_id: int | None) -> None:
+    """Persist one media feature outcome without affecting global AI totals."""
+    try:
+        get_runtime_metrics().record_feature_event(
+            feature,
+            is_error=is_error,
+            user_id=user_id,
+        )
+    except Exception:
+        logger.exception(
+            "[METRICS][MEDIA] feature outcome persistence failed | feature=%s",
+            feature,
+        )
 
 
 def _media_groq_client(groq_client):
@@ -174,6 +193,11 @@ def register_media_handlers(
                 logger.exception("Ошибка распознавания музыки через Shazam")
                 track = None
 
+            _record_media_feature(
+                "music_recognition",
+                is_error=not bool(track),
+                user_id=get_message_actor_id(message),
+            )
             if track:
                 bot.reply_to(
                     message,

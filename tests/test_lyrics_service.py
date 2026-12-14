@@ -1054,6 +1054,87 @@ def test_lrclib_retry_after_blocks_immediate_follow_up(monkeypatch):
     assert service._lrclib_retry_at > time.monotonic()
 
 
+def test_lrclib_get_lyrics_record_shares_retry_after_cooldown(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    response = SimpleNamespace(
+        status_code=429,
+        headers={"Retry-After": "5"},
+    )
+    monkeypatch.setattr(
+        lyrics_module.requests,
+        "get",
+        lambda url, **_kwargs: calls.append(url) or response,
+    )
+
+    service = LyricsService()
+    assert service.get_lyrics_record(77) is None
+    assert service._lrclib_search({"q": "Nightcall"}) == []
+
+    assert calls == ["https://lrclib.net/api/get/77"]
+    assert service._lrclib_retry_at > time.monotonic()
+
+
+def test_lrclib_get_lyrics_record_observes_cancellation_before_dispatch(
+    monkeypatch,
+):
+    import threading
+
+    cancelled = threading.Event()
+    cancelled.set()
+    calls = []
+
+    monkeypatch.setattr(
+        lyrics_module.requests,
+        "get",
+        lambda *_args, **_kwargs: calls.append(True),
+    )
+
+    assert LyricsService().get_lyrics_record(
+        77,
+        cancel_event=cancelled,
+    ) is None
+    assert calls == []
+
+
+def test_lrclib_get_lyrics_record_uses_shared_concurrency_and_rate_limits(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    service = LyricsService()
+    response = SimpleNamespace(
+        status_code=200,
+        headers={},
+        json=lambda: {
+            "id": 77,
+            "trackName": "Nightcall",
+            "artistName": "Kavinsky",
+            "plainLyrics": "A verified verse.",
+            "syncedLyrics": None,
+        },
+        raise_for_status=lambda: None,
+    )
+    semaphore_was_held = []
+
+    def fake_get(url, **_kwargs):
+        semaphore_was_held.append(
+            not service._lrclib_semaphore.acquire(blocking=False)
+        )
+        if not semaphore_was_held[-1]:
+            service._lrclib_semaphore.release()
+        return response
+
+    monkeypatch.setattr(lyrics_module.requests, "get", fake_get)
+
+    record = service.get_lyrics_record(77)
+
+    assert record is not None
+    assert semaphore_was_held == [True]
+    assert service._lrclib_next_request_at > time.monotonic()
+
+
 def test_lrclib_retry_after_accepts_http_date(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from email.utils import format_datetime

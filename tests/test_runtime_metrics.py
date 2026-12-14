@@ -97,6 +97,57 @@ def test_runtime_metrics_counts_incoming_requests_without_ai_completion(tmp_path
     assert snapshot["users_month"]["123"]["requests"] == 2
 
 
+def test_ai_outcomes_are_separate_from_user_activity_and_delegation(tmp_path):
+    metrics = RuntimeMetrics(tmp_path / "metrics.sqlite3")
+    metrics.record_user_request(123)
+    metrics.record_request("success", 123, feature="chat")
+    metrics.record_user_request(123)
+    metrics.record_request("music_search_started", 123, feature="chat")
+    metrics.record_user_request(123)
+    metrics.record_request("unexpected_status", 123, feature="chat")
+
+    with sqlite3.connect(metrics.store.database_path) as connection:
+        row = connection.execute(
+            "SELECT requests, ai_requests, success, errors, delegated "
+            "FROM runtime_daily_stats"
+        ).fetchone()
+        feature = connection.execute(
+            "SELECT requests, success, errors FROM runtime_feature_daily_stats "
+            "WHERE feature = 'chat'"
+        ).fetchone()
+
+    assert row == (3, 3, 1, 1, 1)
+    assert feature == (2, 1, 1)
+
+
+def test_runtime_metrics_migrates_existing_daily_stats_schema(tmp_path):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE runtime_daily_stats (
+                day TEXT PRIMARY KEY,
+                requests INTEGER NOT NULL DEFAULT 0,
+                success INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+
+    RuntimeMetrics(database)
+
+    with sqlite3.connect(database) as connection:
+        columns = {
+            row[1] for row in connection.execute(
+                "PRAGMA table_info(runtime_daily_stats)"
+            )
+        }
+    assert {"ai_requests", "delegated"}.issubset(columns)
+
+
 def test_log_incoming_records_user_request_once_at_shared_entry_point():
     metrics = Mock()
     message = SimpleNamespace(
@@ -277,3 +328,40 @@ def test_runtime_metric_calendar_day_uses_configured_timezone(tmp_path, monkeypa
 
     # 22:30 UTC is 01:30 on the next day in the default Europe/Moscow zone.
     assert snapshot["today"]["requests"] == 1
+
+
+def test_runtime_metrics_records_product_feature_outcomes_separately(tmp_path):
+    """Music outcomes are tracked without double-counting global AI requests."""
+    metrics = RuntimeMetrics(tmp_path / "metrics.sqlite3")
+    metrics.record_feature_event(
+        "music_download",
+        is_error=False,
+        user_id=123,
+    )
+    metrics.record_feature_event(
+        "music_download",
+        is_error=True,
+        user_id=123,
+    )
+
+    with sqlite3.connect(metrics.store.database_path) as connection:
+        overall = connection.execute(
+            "SELECT requests FROM runtime_daily_stats"
+        ).fetchone()[0]
+        feature = connection.execute(
+            """
+            SELECT requests, success, errors FROM runtime_feature_daily_stats
+            WHERE feature = ?
+            """,
+            ("music_download",),
+        ).fetchone()
+        unique_users = connection.execute(
+            """
+            SELECT COUNT(*) FROM runtime_feature_user_daily_stats
+            WHERE feature = ?
+            """,
+            ("music_download",),
+        ).fetchone()[0]
+    assert overall == 0
+    assert feature == (2, 1, 1)
+    assert unique_users == 1

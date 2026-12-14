@@ -1127,6 +1127,9 @@ def test_wipe_confirmation_stops_main_and_launches_detached_cleanup(monkeypatch)
     supervisor.stop.side_effect = lambda: events.append("stop") or True
     controller.request_wipe(message(text="/wipe"))
     challenge = bot.reply_to.call_args.args[1]
+    assert ".env" in challenge
+    assert "storage/reports" in challenge
+    assert "temp" in challenge
     token = re.search(r"/wipe_confirm ([0-9a-f]+)", challenge).group(1)
 
     popen = Mock(side_effect=lambda *_args, **_kwargs: events.append("console"))
@@ -1156,6 +1159,8 @@ def test_wipe_confirmation_stops_main_and_launches_detached_cleanup(monkeypatch)
         control_manager.subprocess, "CREATE_NEW_CONSOLE", 0
     )
     assert controller.shutdown_event.is_set()
+    assert controller._active_operation == "wipe"
+    assert controller._wipe_in_progress is True
     bot.stop_polling.assert_called_once()
     assert any(
         "Консоль очистки открыта" in call.args[1]
@@ -1237,6 +1242,49 @@ def test_wipe_aborts_when_main_process_cannot_be_stopped(monkeypatch):
     assert cancel_file.is_file()
     cancel_file.unlink()
     assert not controller.shutdown_event.is_set()
+    assert controller._active_operation is None
+    assert controller._wipe_in_progress is False
+    assert "Очистка отменена" in bot.reply_to.call_args.args[1]
+
+
+def test_wipe_terminates_cleanup_worker_when_cancel_marker_cannot_be_written(monkeypatch):
+    import re
+    import control_manager
+
+    controller, bot, supervisor = make_controller()
+    supervisor.stop.return_value = False
+    controller.request_wipe(message(text="/wipe"))
+    token = re.search(
+        r"/wipe_confirm ([0-9a-f]+)", bot.reply_to.call_args.args[1]
+    ).group(1)
+
+    cleanup_process = Mock()
+    monkeypatch.setattr(
+        control_manager.subprocess, "Popen", Mock(return_value=cleanup_process)
+    )
+
+    def fail_write_text(*_args, **_kwargs):
+        raise OSError("temporary directory unavailable")
+
+    monkeypatch.setattr(control_manager.Path, "write_text", fail_write_text)
+
+    class ImmediateThread:
+        def __init__(self, *, target, args, name, daemon):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(control_manager.threading, "Thread", ImmediateThread)
+    controller.confirm_wipe(message(text=f"/wipe_confirm {token}"))
+
+    cleanup_process.terminate.assert_called_once_with()
+    cleanup_process.wait.assert_called_once_with(timeout=5)
+    cleanup_process.kill.assert_not_called()
+    assert not controller.shutdown_event.is_set()
+    assert controller._active_operation is None
+    assert controller._wipe_in_progress is False
     assert "Очистка отменена" in bot.reply_to.call_args.args[1]
 
 
@@ -1518,3 +1566,74 @@ def test_request_wipe_does_not_create_confirmation_while_wipe_is_running():
     bot.reply_to.assert_called_once()
     assert "уже выполняется" in bot.reply_to.call_args.args[1]
     assert controller._wipe_confirmation is None
+
+
+
+def test_wipe_request_is_rejected_while_lifecycle_operation_is_active():
+    controller, bot, _supervisor = make_controller()
+    controller._active_operation = "restart"
+
+    controller.request_wipe(message(text="/wipe"))
+
+    bot.reply_to.assert_called_once()
+    assert "операция управления" in bot.reply_to.call_args.args[1].lower()
+    assert controller._wipe_confirmation is None
+
+
+def test_wipe_confirmation_cannot_race_with_new_lifecycle_operation(monkeypatch):
+    import re
+    import control_manager
+
+    controller, bot, _supervisor = make_controller()
+    controller.request_wipe(message(text="/wipe"))
+    prompt = bot.reply_to.call_args.args[1]
+    token = re.search(r"/wipe_confirm ([0-9a-f]+)", prompt).group(1)
+    controller._active_operation = "restart"
+    popen = Mock()
+    monkeypatch.setattr(control_manager.subprocess, "Popen", popen)
+
+    controller.confirm_wipe(message(text=f"/wipe_confirm {token}"))
+
+    popen.assert_not_called()
+    assert controller._wipe_in_progress is False
+    assert controller._active_operation == "restart"
+    assert controller._wipe_confirmation is not None
+    assert "Подтверждение не использовано" in bot.reply_to.call_args.args[1]
+
+
+def test_wipe_launcher_failure_releases_lifecycle_and_wipe_guards(monkeypatch):
+    import re
+    import control_manager
+
+    controller, bot, _supervisor = make_controller()
+    controller.request_wipe(message(text="/wipe"))
+    prompt = bot.reply_to.call_args.args[1]
+    token = re.search(r"/wipe_confirm ([0-9a-f]+)", prompt).group(1)
+
+    class FailedThread:
+        def __init__(self, **_kwargs):
+            pass
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(control_manager.threading, "Thread", FailedThread)
+    controller.confirm_wipe(message(text=f"/wipe_confirm {token}"))
+
+    assert controller._active_operation is None
+    assert controller._wipe_in_progress is False
+
+
+
+def test_wipe_confirmation_notice_failure_releases_lifecycle_and_wipe_guards():
+    import re
+
+    controller, bot, _supervisor = make_controller()
+    controller.request_wipe(message(text="/wipe"))
+    prompt = bot.reply_to.call_args.args[1]
+    token = re.search(r"/wipe_confirm ([0-9a-f]+)", prompt).group(1)
+    bot.reply_to.side_effect = RuntimeError("Telegram unavailable")
+
+    controller.confirm_wipe(message(text=f"/wipe_confirm {token}"))
+
+    assert controller._active_operation is None
+    assert controller._wipe_in_progress is False

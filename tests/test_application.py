@@ -877,3 +877,105 @@ def test_pending_activity_report_failure_does_not_interrupt_startup_flush(monkey
     app._flush_pending_updates("neurovia_test_bot")
 
     assert bot.get_updates_calls[-1]["offset"] == 2
+
+
+def test_zero_activity_report_is_persisted_for_delivery(monkeypatch):
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    report_service = Mock()
+    app = Application(
+        PendingUpdatesBot([]),
+        FakeGroq(),
+        FakeService(),
+        pending_activity_report_service=report_service,
+    )
+
+    app._send_pending_activity_report(
+        {"users": {}, "total": 0, "messages": 0, "callbacks": 0},
+        queue_drained=True,
+    )
+
+    report_service.enqueue.assert_called_once()
+    report_id, chunks = report_service.enqueue.call_args.args
+    assert report_id
+    assert any("За время простоя обращений не было." in chunk for chunk in chunks)
+
+
+
+def test_report_workers_are_stopped_when_later_worker_startup_fails(monkeypatch):
+    monkeypatch.setattr(application_module, "configure_bot_commands", lambda bot: None)
+
+    class ReportWorker:
+        def __init__(self, *, fail_start=False):
+            self.fail_start = fail_start
+            self.start_calls = 0
+            self.stop_calls = 0
+
+        def start(self):
+            self.start_calls += 1
+            if self.fail_start:
+                raise RuntimeError("report worker startup failed")
+
+        def stop(self):
+            self.stop_calls += 1
+            return True
+
+    daily = ReportWorker()
+    pending = ReportWorker(fail_start=True)
+    bot = FakeBot([KeyboardInterrupt()])
+    music = FakeService()
+    groq = FakeGroq()
+    app = Application(
+        bot,
+        groq,
+        music,
+        daily_report_service=daily,
+        pending_activity_report_service=pending,
+    )
+    app._lifecycle_client.start = lambda **_kwargs: True
+    app._lifecycle_client.stop = lambda: True
+
+    with pytest.raises(RuntimeError, match="report worker startup failed"):
+        app.start()
+
+    assert daily.start_calls == 1
+    assert pending.start_calls == 1
+    assert daily.stop_calls == 1
+    assert pending.stop_calls == 1
+    assert music.shutdown_calls == 1
+    assert groq.close_calls == 1
+
+
+def test_report_worker_shutdown_failure_keeps_dependent_resources_open(monkeypatch):
+    monkeypatch.setattr(application_module, "configure_bot_commands", lambda bot: None)
+
+    class ReportWorker:
+        def start(self):
+            return None
+
+        def stop(self):
+            return False
+
+    bot = FakeBot([KeyboardInterrupt()])
+    music = FakeService()
+    groq = FakeGroq()
+    ai = FakeService()
+    maintenance_calls = []
+    app = Application(
+        bot,
+        groq,
+        music,
+        ai_service=ai,
+        daily_report_service=ReportWorker(),
+        sqlite_maintenance=lambda: maintenance_calls.append(True),
+    )
+    app._lifecycle_client.start = lambda **_kwargs: True
+    app._lifecycle_client.stop = lambda: True
+
+    app.start()
+
+    assert bot.stop_calls >= 1
+    assert bot.stop_bot_calls == 0
+    assert music.shutdown_calls == 0
+    assert ai.shutdown_calls == 0
+    assert groq.close_calls == 0
+    assert maintenance_calls == []

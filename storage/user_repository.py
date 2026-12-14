@@ -35,6 +35,8 @@ class UserRepository:
         self,
         user_id: int | str,
         now: datetime | None = None,
+        *,
+        source: str | None = None,
     ) -> tuple[RegistrationStatus, UserStats]:
         """Атомарно обновляет статистику при команде /start."""
         user_key = str(user_id)
@@ -92,7 +94,10 @@ class UserRepository:
 
             return user, (status, user.copy())
 
-        result = self.store.update(user_key, update_user)
+        if source is None:
+            result = self.store.update(user_key, update_user)
+        else:
+            result = self.store.update(user_key, update_user, source=source)
 
         logger.info("Обновлена статистика пользователя %s", user_key)
         return result

@@ -31,7 +31,7 @@ class SQLiteRuntimeMetricsStore:
         timeout: float = 5.0,
         max_events: int = 20_000,
         event_retention: timedelta = timedelta(hours=24),
-        daily_retention_days: int = 45,
+        daily_retention_days: int = 90,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout должен быть положительным числом.")
@@ -76,8 +76,10 @@ class SQLiteRuntimeMetricsStore:
                 CREATE TABLE IF NOT EXISTS runtime_daily_stats (
                     day TEXT PRIMARY KEY,
                     requests INTEGER NOT NULL DEFAULT 0 CHECK (requests >= 0),
+                    ai_requests INTEGER NOT NULL DEFAULT 0 CHECK (ai_requests >= 0),
                     success INTEGER NOT NULL DEFAULT 0 CHECK (success >= 0),
                     errors INTEGER NOT NULL DEFAULT 0 CHECK (errors >= 0),
+                    delegated INTEGER NOT NULL DEFAULT 0 CHECK (delegated >= 0),
                     tokens INTEGER NOT NULL DEFAULT 0 CHECK (tokens >= 0),
                     prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
                     completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0)
@@ -110,6 +112,26 @@ class SQLiteRuntimeMetricsStore:
                     tokens INTEGER NOT NULL DEFAULT 0 CHECK (tokens >= 0),
                     PRIMARY KEY (day, model),
                     FOREIGN KEY (day) REFERENCES runtime_daily_stats(day) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_feature_daily_stats (
+                    day TEXT NOT NULL,
+                    feature TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0 CHECK (requests >= 0),
+                    success INTEGER NOT NULL DEFAULT 0 CHECK (success >= 0),
+                    errors INTEGER NOT NULL DEFAULT 0 CHECK (errors >= 0),
+                    PRIMARY KEY (day, feature),
+                    FOREIGN KEY (day) REFERENCES runtime_daily_stats(day) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_feature_user_daily_stats (
+                    day TEXT NOT NULL,
+                    feature TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    PRIMARY KEY (day, feature, user_id),
+                    FOREIGN KEY (day, feature)
+                        REFERENCES runtime_feature_daily_stats(day, feature)
+                        ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS runtime_user_model_daily_stats (
@@ -161,6 +183,19 @@ class SQLiteRuntimeMetricsStore:
                 );
                 """
             )
+            # Migrate existing installations without rebuilding their metrics.
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(runtime_daily_stats)"
+                ).fetchall()
+            }
+            for name in ("ai_requests", "delegated"):
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE runtime_daily_stats ADD COLUMN {name} "
+                        f"INTEGER NOT NULL DEFAULT 0 CHECK ({name} >= 0)"
+                    )
 
     @staticmethod
     def _ensure_day(connection: sqlite3.Connection, day: str) -> None:
@@ -186,12 +221,31 @@ class SQLiteRuntimeMetricsStore:
     def _prune(self, connection: sqlite3.Connection, now: datetime) -> None:
         day_cutoff = (
             now.astimezone(BOT_TZ).date()
-            - timedelta(days=self.daily_retention_days)
+            - timedelta(days=self.daily_retention_days - 1)
         ).isoformat()
-        connection.execute(
-            "DELETE FROM runtime_daily_stats WHERE day < ?",
-            (day_cutoff,),
-        )
+        report_queue_exists = connection.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'runtime_daily_reports'
+            """
+        ).fetchone()
+        if report_queue_exists:
+            connection.execute(
+                """
+                DELETE FROM runtime_daily_stats
+                WHERE day < ?
+                  AND day NOT IN (
+                      SELECT report_day FROM runtime_daily_reports
+                      WHERE status IN ('pending', 'sending')
+                  )
+                """,
+                (day_cutoff,),
+            )
+        else:
+            connection.execute(
+                "DELETE FROM runtime_daily_stats WHERE day < ?",
+                (day_cutoff,),
+            )
 
         event_cutoff = (now - self.event_retention).isoformat()
         connection.execute(
@@ -248,25 +302,111 @@ class SQLiteRuntimeMetricsStore:
         is_error: bool,
         user_id: int | None,
         now: datetime,
+        feature: str | None = None,
+        is_delegated: bool = False,
     ) -> None:
-        """Учитывает успешный или ошибочный результат обработки запроса."""
+        """Persist one AI request outcome; delegation is neither success nor failure."""
+        if not isinstance(is_error, bool) or not isinstance(is_delegated, bool):
+            raise TypeError("Outcome flags must be bool")
+        if is_error and is_delegated:
+            raise ValueError("A request cannot be both failed and delegated")
         day = now.astimezone(BOT_TZ).date().isoformat()
-        field = "errors" if is_error else "success"
-        status = "result_error" if is_error else "result_success"
         normalized_user = str(user_id) if user_id is not None else None
+        outcome = "delegated" if is_delegated else (
+            "result_error" if is_error else "result_success"
+        )
         with self._connection(write=True) as connection:
             self._ensure_day(connection, day)
             connection.execute(
-                f"UPDATE runtime_daily_stats SET {field} = {field} + 1 WHERE day = ?",
-                (day,),
+                """
+                UPDATE runtime_daily_stats
+                SET ai_requests = ai_requests + 1,
+                    success = success + ?,
+                    errors = errors + ?,
+                    delegated = delegated + ?
+                WHERE day = ?
+                """,
+                (
+                    int(not is_error and not is_delegated),
+                    int(is_error),
+                    int(is_delegated),
+                    day,
+                ),
             )
             connection.execute(
                 """
                 INSERT INTO runtime_request_events (occurred_at, status, user_id)
                 VALUES (?, ?, ?)
                 """,
-                (now.isoformat(), status, normalized_user),
+                (now.isoformat(), outcome, normalized_user),
             )
+            # Delegation is routing, not a completed product-feature response.
+            if not is_delegated:
+                feature_key = str(feature or "unknown").strip().lower()[:32] or "unknown"
+                connection.execute(
+                    """
+                    INSERT INTO runtime_feature_daily_stats (
+                        day, feature, requests, success, errors
+                    )
+                    VALUES (?, ?, 1, ?, ?)
+                    ON CONFLICT(day, feature) DO UPDATE SET
+                        requests = requests + 1,
+                        success = success + excluded.success,
+                        errors = errors + excluded.errors
+                    """,
+                    (day, feature_key, int(not is_error), int(is_error)),
+                )
+                if normalized_user is not None:
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO runtime_feature_user_daily_stats (
+                            day, feature, user_id
+                        ) VALUES (?, ?, ?)
+                        """,
+                        (day, feature_key, normalized_user),
+                    )
+            self._prune(connection, now)
+
+    def record_feature_event(
+        self,
+        *,
+        feature: str,
+        is_error: bool,
+        user_id: int | None,
+        now: datetime,
+    ) -> None:
+        """Record one non-AI product outcome without changing global AI totals."""
+        if not isinstance(feature, str) or not feature.strip():
+            raise ValueError("feature must be a non-empty string")
+        if not isinstance(is_error, bool):
+            raise TypeError("is_error must be bool")
+        day = now.astimezone(BOT_TZ).date().isoformat()
+        normalized_user = str(user_id) if user_id is not None else None
+        feature_key = feature.strip().lower()[:32]
+        field = "errors" if is_error else "success"
+        with self._connection(write=True) as connection:
+            self._ensure_day(connection, day)
+            connection.execute(
+                f"""
+                INSERT INTO runtime_feature_daily_stats (
+                    day, feature, requests, success, errors
+                )
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(day, feature) DO UPDATE SET
+                    requests = requests + 1,
+                    {field} = {field} + 1
+                """,
+                (day, feature_key, int(not is_error), int(is_error)),
+            )
+            if normalized_user is not None:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO runtime_feature_user_daily_stats (
+                        day, feature, user_id
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (day, feature_key, normalized_user),
+                )
             self._prune(connection, now)
 
     def record_usage(

@@ -82,18 +82,42 @@ class RuntimeMetrics:
         normalized_user_id = user_id if self._valid_user_id(user_id) else None
         self.store.record_user_request(normalized_user_id, self._now())
 
-    def record_request(self, status: str, user_id: int | None = None) -> None:
+    def record_request(
+        self,
+        status: str,
+        user_id: int | None = None,
+        *,
+        feature: str | None = None,
+    ) -> None:
         """Record the outcome of an already-counted non-admin request."""
         if self._is_admin_user(user_id):
             return
-        is_error = status in {
-            "failed",
-            "invalid_action",
-            "empty_response",
-            "rejected_no_music_handler",
-        }
+        delegated = status == "music_search_started"
+        is_error = status not in {"success", "music_search_started"}
         normalized_user_id = user_id if self._valid_user_id(user_id) else None
         self.store.record_request(
+            is_error=is_error,
+            is_delegated=delegated,
+            user_id=normalized_user_id,
+            now=self._now(),
+            feature=feature,
+        )
+
+    def record_feature_event(
+        self,
+        feature: str,
+        *,
+        is_error: bool,
+        user_id: int | None = None,
+    ) -> None:
+        """Record a non-AI product feature outcome for daily reporting."""
+        if self._is_admin_user(user_id):
+            return
+        normalized_user_id = (
+            user_id if self._valid_user_id(user_id) else None
+        )
+        self.store.record_feature_event(
+            feature=feature,
             is_error=is_error,
             user_id=normalized_user_id,
             now=self._now(),

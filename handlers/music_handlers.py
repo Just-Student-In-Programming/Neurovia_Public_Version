@@ -31,6 +31,7 @@ from presentation import MessageRenderer
 from presentation.telegram_delivery import safe_answer_callback_query
 from prompts.content import MUSIC_PROMPTS
 from services.mode_manager import ModeManager
+from services.runtime_metrics import get_runtime_metrics
 from services.music_task_queue import MusicTaskQueue
 from services.music_search_utils import (
     clean_music_clue,
@@ -116,6 +117,7 @@ class MusicSearchSession:
     upload_in_progress: bool = False
     upload_delivery_confirmed: bool = False
     download_attempts: int = 0
+    search_metric_recorded: bool = False
     guard_user_id: int | None = None
     guard_owner: str | None = None
     owner_id: int | None = None
@@ -1112,6 +1114,25 @@ def register_music_handlers(
         keyboard.add(types.InlineKeyboardButton("⬅️ В музыкальное меню", callback_data=f"music_menu_{scope_key[1]}"))
         return keyboard
 
+    def record_product_metric(
+        feature: str,
+        *,
+        is_error: bool,
+        actor_id: int | None,
+    ) -> None:
+        """Persist a bounded product outcome without affecting AI request totals."""
+        try:
+            get_runtime_metrics().record_feature_event(
+                feature,
+                is_error=is_error,
+                user_id=actor_id,
+            )
+        except Exception:
+            logger.exception(
+                "[METRICS][MUSIC] feature outcome persistence failed | feature=%s",
+                feature,
+            )
+
     def log_lyrics_event(
         chat_id: int,
         actor_id: int,
@@ -1136,6 +1157,16 @@ def register_music_handlers(
             total_pages if total_pages is not None else "-",
             reason or "-", error_type or "-",
         )
+        if action in {"lyrics_lookup", "lyrics_continue_lookup"} and status in {
+            "success",
+            "not_found",
+            "failed",
+        }:
+            record_product_metric(
+                "lyrics",
+                is_error=status != "success",
+                actor_id=actor_id,
+            )
         user_logger.info(
             "OUT | chat=%s | action=%s | status=%s | session=%s | track_id=%s | "
             "page=%s/%s | reason=%s | error=%s",
@@ -1183,6 +1214,12 @@ def register_music_handlers(
         reason: str | None = None,
     ) -> None:
         """Record the outcome of one concrete download/upload attempt."""
+        if status in {"success", "failed", "unknown"}:
+            record_product_metric(
+                "music_download",
+                is_error=status != "success",
+                actor_id=session.owner_id,
+            )
         user_logger.info(
             "OUT | chat=%s | action=music_upload | status=%s | search=%s | attempt=%s | stage=%s | "
             "title=%s | artist=%s | source=%s | size_bytes=%s | msg=%s | reason=%s | error=%s",
@@ -1275,7 +1312,16 @@ def register_music_handlers(
                 "Нашли несколько вариантов. Пометки помогут выбрать нужную версию.",
                 reply_markup=keyboard,
             )
+            # Publish the callback target before synchronous SQLite metrics I/O.
+            # Telegram can deliver a button callback as soon as send_message returns.
             session.results_message_id = getattr(sent_message, "message_id", None)
+            if not session.search_metric_recorded:
+                record_product_metric(
+                    "music_search",
+                    is_error=False,
+                    actor_id=session.owner_id,
+                )
+                session.search_metric_recorded = True
             elapsed_ms = (time.perf_counter() - session.started_at) * 1000
             logger.info(
                 "[MUSIC][SESSION][RESULTS_SHOWN] trace_id=%s count=%s chat=%s user=%s search=%s elapsed_ms=%.1f message_id=%s",
@@ -1401,6 +1447,13 @@ def register_music_handlers(
                     return
 
                 if not results:
+                    if not session.search_metric_recorded:
+                        record_product_metric(
+                            "music_search",
+                            is_error=True,
+                            actor_id=session.owner_id,
+                        )
+                        session.search_metric_recorded = True
                     logger.info(
                         "[MUSIC][SESSION][NO_RESULTS] stage=audio chat=%s search=%s query_len=%s",
                         chat_id,
@@ -1440,6 +1493,17 @@ def register_music_handlers(
                 send_audio_results(chat_id, session, results[:5])
 
             except Exception:
+                if (
+                    is_current(chat_id, session)
+                    and not session.cancel_event.is_set()
+                    and not session.search_metric_recorded
+                ):
+                    record_product_metric(
+                        "music_search",
+                        is_error=True,
+                        actor_id=session.owner_id,
+                    )
+                    session.search_metric_recorded = True
                 if is_current(chat_id, session):
                     logger.exception(
                         "[MUSIC][AUDIO][ERROR] chat=%s search=%s",
@@ -1533,14 +1597,16 @@ def register_music_handlers(
         show_lyrics_page(
             chat_id, scope_key, track_id, first_page, message_id=message_id
         )
+        # Mark the result complete before metrics perform synchronous SQLite I/O.
+        # The user may send a correction immediately after the lyrics message appears.
+        session.phase = "completed"
+        session.awaiting_clue_expires_at = None
         log_lyrics_event(
             chat_id, actor_id,
             "lyrics_lookup" if mode == "lyrics" else "lyrics_continue_lookup",
             "success", session=session, track_id=track_id,
             page=first_page + 1, total_pages=len(pages),
         )
-        session.phase = "completed"
-        session.awaiting_clue_expires_at = None
         return True
 
     def run_lyrics_search(
@@ -3590,7 +3656,7 @@ def register_music_handlers(
                 return
             record_user_callback(call)
             remember_rejected_candidate(session)
-            activate_awaiting_clue(chat_id, session)
+            activate_awaiting_clue(chat_id, session, send_prompt=True)
             safe_answer_callback_query(bot, call.id)
             try:
                 bot.edit_message_reply_markup(

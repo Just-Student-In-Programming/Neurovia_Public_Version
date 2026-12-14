@@ -27,6 +27,8 @@ from presentation.telegram_delivery import safe_answer_callback_query
 from security import RequestGuard
 from security.moderation_coordinator import ModerationCoordinator
 from services.ai_service import AIService
+from services.daily_report_service import DailyReportService
+from services.pending_activity_report_service import PendingActivityReportService
 from services.groq_usage import set_quota_alert_callback
 from services.lyrics_service import LyricsService
 from services.music_service import MusicService
@@ -317,6 +319,18 @@ def create_application() -> Application:
         # Register after the shared gate so nvsub:check cannot resume access during maintenance.
         subscription_handlers.register_handlers()
 
+        daily_report_service = DailyReportService(
+            bot=bot,
+            database_path=config.DATABASE_PATH,
+            admin_chat_id=config.ADMIN_CHAT_ID,
+        )
+
+        pending_activity_report_service = PendingActivityReportService(
+            bot=bot,
+            database_path=config.DATABASE_PATH,
+            admin_chat_id=config.ADMIN_CHAT_ID,
+        )
+
         application = Application(
             bot=bot,
             groq_client=groq_client,
@@ -328,6 +342,8 @@ def create_application() -> Application:
             sqlite_maintenance=run_default_sqlite_maintenance,
             is_user_blocked=moderation_repository.is_user_blocked,
             user_repository=user_repository,
+            daily_report_service=daily_report_service,
+            pending_activity_report_service=pending_activity_report_service,
         )
 
         set_quota_alert_callback(notify_quota_admins)

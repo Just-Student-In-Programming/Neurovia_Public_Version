@@ -375,25 +375,26 @@ class LyricsService:
             )
             return fallback_terms()
 
-    def _lrclib_search(
+    def _lrclib_request(
         self,
-        params: dict[str, str],
+        url: str,
         *,
+        params: dict[str, str] | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> list[dict[str, Any]]:
-        """Ищет в LRCLIB с ограничением параллелизма, частоты запросов и паузой после ошибок."""
+    ):
+        """Выполняет LRCLIB HTTP-запрос через общий лимитер и Retry-After cooldown."""
         if cancel_event is not None and cancel_event.is_set():
-            return []
+            return None
 
         acquire_deadline = time.monotonic() + 3.0
         acquired = False
         while not acquired:
             if cancel_event is not None and cancel_event.is_set():
-                return []
+                return None
             remaining = acquire_deadline - time.monotonic()
             if remaining <= 0:
                 logger.warning("LRCLIB concurrency limit reached.")
-                return []
+                return None
             acquired = self._lrclib_semaphore.acquire(
                 timeout=min(0.2, remaining)
             )
@@ -403,21 +404,28 @@ class LyricsService:
                 now = time.monotonic()
                 if now < self._lrclib_retry_at:
                     logger.info("LRCLIB request deferred until Retry-After expires.")
-                    return []
+                    return None
 
-                wait_seconds = max(0.0, self._lrclib_next_request_at - now)
-                if wait_seconds and cancel_event is not None:
+                scheduled_at = max(now, self._lrclib_next_request_at)
+                self._lrclib_next_request_at = scheduled_at + 0.7
+                wait_seconds = scheduled_at - now
+
+            if wait_seconds:
+                if cancel_event is not None:
                     if cancel_event.wait(wait_seconds):
-                        return []
-                elif wait_seconds:
+                        return None
+                else:
                     time.sleep(wait_seconds)
 
-                if cancel_event is not None and cancel_event.is_set():
-                    return []
-                self._lrclib_next_request_at = time.monotonic() + 0.7
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            with self._lrclib_rate_lock:
+                if time.monotonic() < self._lrclib_retry_at:
+                    logger.info("LRCLIB request cancelled by active Retry-After cooldown.")
+                    return None
 
             response = requests.get(
-                "https://lrclib.net/api/search",
+                url,
                 params=params,
                 headers={
                     "User-Agent": (
@@ -454,9 +462,34 @@ class LyricsService:
                     response.status_code,
                     retry_after,
                 )
-                return []
+                return None
 
             response.raise_for_status()
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            return response
+        except requests.RequestException:
+            logger.warning("LRCLIB request failed.", exc_info=True)
+            return None
+        finally:
+            self._lrclib_semaphore.release()
+
+    def _lrclib_search(
+        self,
+        params: dict[str, str],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Ищет в LRCLIB с общим ограничением параллелизма и частоты запросов."""
+        response = self._lrclib_request(
+            "https://lrclib.net/api/search",
+            params=params,
+            cancel_event=cancel_event,
+        )
+        if response is None:
+            return []
+
+        try:
             payload = response.json()
             if not isinstance(payload, list):
                 logger.warning("LRCLIB returned an unexpected search payload.")
@@ -465,14 +498,9 @@ class LyricsService:
                 item for item in payload[:20]
                 if isinstance(item, dict)
             ]
-        except requests.RequestException:
-            logger.warning("LRCLIB request failed.", exc_info=True)
-            return []
         except (TypeError, ValueError):
             logger.warning("LRCLIB returned invalid JSON.", exc_info=True)
             return []
-        finally:
-            self._lrclib_semaphore.release()
 
     def find_lyrics_record(
         self,
@@ -1334,17 +1362,12 @@ class LyricsService:
             return None
 
         try:
-            response = requests.get(
+            response = self._lrclib_request(
                 f"https://lrclib.net/api/get/{identity}",
-                headers={
-                    "User-Agent": (
-                        "Neurovia/1.0 "
-                        "(https://github.com/whtfly/Neurovia)"
-                    )
-                },
-                timeout=(3.0, 8.0),
+                cancel_event=cancel_event,
             )
-            response.raise_for_status()
+            if response is None:
+                return None
             record = response.json()
             if not isinstance(record, dict) or not self._plain_lyrics(record):
                 return None

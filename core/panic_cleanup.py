@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import ssl
 import sys
 import time
@@ -57,17 +58,24 @@ def _wait_for_process_exit(
     cancel_file: str | Path | None = None,
 ) -> bool:
     """Wait without killing either process; cancellation never touches user data."""
+    def cancellation_requested() -> bool:
+        return cancel_file is not None and Path(cancel_file).exists()
+
+    if cancellation_requested():
+        print(_paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW), flush=True)
+        return False
     if pid <= 0:
         return True
-    process = None
+
     try:
         process = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return True
+        # The parent may have exited after creating the cancellation marker.
+        return not cancellation_requested()
 
     deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
     while True:
-        if cancel_file is not None and Path(cancel_file).exists():
+        if cancellation_requested():
             print(_paint("[CANCELLED] Остановка отменена; файлы не удалялись.", _YELLOW), flush=True)
             return False
         remaining = None if deadline is None else deadline - time.monotonic()
@@ -75,34 +83,192 @@ def _wait_for_process_exit(
             return False
         try:
             process.wait(timeout=min(0.25, remaining) if remaining is not None else 0.25)
-            return True
+            # Recheck after wait: the marker may have appeared while wait() blocked.
+            return not cancellation_requested()
         except psutil.TimeoutExpired:
             continue
         except psutil.NoSuchProcess:
-            return True
+            return not cancellation_requested()
         except psutil.Error:
             logger.exception("Could not verify process exit | pid=%s", pid)
             return False
 
 
-def _cleanup_targets(project_dir: Path) -> list[Path]:
-    data_dir = project_dir / "storage" / "data"
-    database_files = []
-    for database in (
-        data_dir / "neurovia.sqlite3",
-        data_dir / "music_cache.sqlite3",
-    ):
-        database_files.extend(
-            Path(str(database) + suffix)
-            for suffix in ("", "-wal", "-shm", "-journal")
+def _cleanup_targets(project_dir: Path, failed: list | None = None) -> list[Path]:
+    """Collect runtime data in deletion priority order; never include project secrets."""
+    root = Path(project_dir)
+    discovery_failures = failed if failed is not None else []
+
+    def record_failure(path: Path, error: OSError) -> None:
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            relative = str(path)
+        discovery_failures.append({
+            "path": relative,
+            "error": f"{type(error).__name__}: {error}",
+        })
+
+    targets: list[Path] = []
+    data_dir = root / "storage" / "data"
+    try:
+        if data_dir.is_dir() and not data_dir.is_symlink():
+            for candidate in sorted(data_dir.glob("*.sqlite3*")):
+                try:
+                    if candidate.is_symlink():
+                        record_failure(candidate, OSError("symbolic link not followed"))
+                    elif candidate.is_file():
+                        targets.append(candidate)
+                except OSError as exc:
+                    record_failure(candidate, exc)
+        elif data_dir.is_symlink():
+            record_failure(data_dir, OSError("symbolic link directory not followed"))
+    except OSError as exc:
+        record_failure(data_dir, exc)
+
+    def collect_tree(directory: Path) -> list[Path]:
+        collected: list[Path] = []
+        try:
+            if directory.is_symlink():
+                record_failure(directory, OSError("symbolic link directory not followed"))
+                return collected
+        except OSError as exc:
+            record_failure(directory, exc)
+            return collected
+
+        def on_walk_error(error: OSError) -> None:
+            if isinstance(error, FileNotFoundError):
+                return
+            failed_path = Path(error.filename) if error.filename else directory
+            record_failure(failed_path, error)
+
+        for current, dirnames, filenames in os.walk(
+            directory, topdown=True, followlinks=False, onerror=on_walk_error
+        ):
+            current_path = Path(current)
+            safe_dirs = []
+            for dirname in dirnames:
+                candidate_dir = current_path / dirname
+                try:
+                    if candidate_dir.is_symlink():
+                        record_failure(
+                            candidate_dir,
+                            OSError("symbolic link directory not followed"),
+                        )
+                    else:
+                        safe_dirs.append(dirname)
+                except OSError as exc:
+                    record_failure(candidate_dir, exc)
+            dirnames[:] = safe_dirs
+
+            for filename in filenames:
+                candidate = current_path / filename
+                try:
+                    if candidate.is_symlink():
+                        record_failure(candidate, OSError("symbolic link not followed"))
+                    elif candidate.is_file():
+                        collected.append(candidate)
+                except OSError as exc:
+                    record_failure(candidate, exc)
+        return sorted(collected)
+
+    targets.extend(collect_tree(root / "storage" / "reports"))
+    targets.extend(collect_tree(root / "temp"))
+    targets.extend(collect_tree(root / "logs"))
+    return targets
+
+
+def _path_belongs_to_project(value: str, root: Path) -> bool:
+    """Check a path prefix with a directory boundary, not a loose substring."""
+    normalized_root = os.path.normcase(str(root.resolve())).replace("\\", "/").rstrip("/")
+    normalized_value = os.path.normcase(str(value).strip().strip('"')).replace("\\", "/")
+    start = normalized_value.find(normalized_root)
+    while start >= 0:
+        end = start + len(normalized_root)
+        if end == len(normalized_value) or normalized_value[end] == "/":
+            return True
+        start = normalized_value.find(normalized_root, start + 1)
+    return False
+
+
+def _terminate_orphaned_project_processes(root: Path, failed: list) -> int:
+    """Kill known media/runtime children whose executable or command line is in root."""
+    terminated = 0
+    expected_names = {"ffmpeg.exe", "ffprobe.exe", "node.exe"}
+    try:
+        processes = psutil.process_iter(["pid", "name", "exe", "cmdline"])
+        for process in processes:
+            try:
+                info = process.info
+                name = str(info.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+                if name not in expected_names:
+                    continue
+                exe = str(info.get("exe") or "")
+                command_line = info.get("cmdline") or []
+                belongs = _path_belongs_to_project(exe, root) if exe else False
+                if not belongs:
+                    belongs = any(
+                        _path_belongs_to_project(str(argument), root)
+                        for argument in command_line
+                    )
+                if not belongs:
+                    continue
+                pid = int(info.get("pid") or process.pid)
+                try:
+                    process.kill()
+                    process.wait(timeout=2.0)
+                    terminated += 1
+                except psutil.NoSuchProcess:
+                    terminated += 1
+                except (psutil.Error, OSError) as exc:
+                    failed.append({
+                        "path": f"process:{pid}",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    logger.warning(
+                        "Could not terminate orphaned project process | pid=%s | error_type=%s",
+                        pid,
+                        type(exc).__name__,
+                    )
+            except (psutil.Error, OSError, TypeError, ValueError) as exc:
+                pid = getattr(process, "pid", "unknown")
+                failed.append({
+                    "path": f"process:{pid}",
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+    except psutil.Error as exc:
+        failed.append({
+            "path": "process:enumeration",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        logger.warning(
+            "Could not enumerate project child processes | error_type=%s",
+            type(exc).__name__,
         )
-    log_dir = project_dir / "logs"
-    log_files = (
-        sorted(path for path in log_dir.rglob("*") if path.is_file() and not path.is_symlink())
-        if log_dir.exists()
-        else []
-    )
-    return [path for path in database_files if path.is_file() and not path.is_symlink()] + log_files
+    return terminated
+
+
+def _remove_empty_subdirectories(root: Path, failed: list) -> None:
+    """Remove empty descendants while preserving each configured root directory."""
+    for directory in (
+        root / "storage" / "reports",
+        root / "temp",
+        root / "logs",
+    ):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        for current, dirnames, _filenames in os.walk(directory, topdown=False):
+            for dirname in dirnames:
+                candidate = Path(current) / dirname
+                try:
+                    candidate.rmdir()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    failed.append({
+                        "path": candidate.relative_to(root).as_posix(),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
 
 
 def _render_bar(percent: int, width: int = 18) -> str:
@@ -200,14 +366,24 @@ def cleanup_after_parent_exit(
     retry_delay: float = 0.25,
     progress_callback=None,
 ) -> dict:
-    """Wait for both application processes, then shred/remove agreed DB/log files."""
+    """Wait for both application processes, then shred/remove sensitive project data."""
     if parent_pid <= 0:
         raise ValueError("parent_pid must be positive")
+    if retry_count < 1:
+        raise ValueError("retry_count must be at least 1")
+    if retry_delay < 0:
+        raise ValueError("retry_delay must be non-negative")
+
     root = Path(project_dir).resolve()
     operation_started = time.perf_counter() if started_at is None else started_at
     shutdown_started = time.perf_counter()
     print("\n☢ NEUROVIA / PROTOCOL ZERO", flush=True)
     print(_paint("[01/04] Остановка Neurovia и Control Manager...", _CYAN), flush=True)
+    def raise_if_cancelled() -> None:
+        if cancel_file is not None and Path(cancel_file).exists():
+            raise CleanupCancelled("Cleanup was cancelled by Control Manager.")
+
+    raise_if_cancelled()
     if not _wait_for_process_exit(
         parent_pid, timeout=wait_timeout, cancel_file=cancel_file
     ):
@@ -220,21 +396,48 @@ def cleanup_after_parent_exit(
         if cancel_file is not None and Path(cancel_file).exists():
             raise CleanupCancelled("Cleanup was cancelled by Control Manager.")
         raise TimeoutError("Neurovia did not exit; cleanup was not started.")
+    raise_if_cancelled()
     shutdown_seconds = time.perf_counter() - shutdown_started
-    print(_paint(f"[OK] Оба процесса завершены за {shutdown_seconds:.2f} сек.", _GREEN), flush=True)
+    print(
+        _paint(f"[OK] Оба процесса завершены за {shutdown_seconds:.2f} сек.", _GREEN),
+        flush=True,
+    )
+    failed = []
+    terminated_children = _terminate_orphaned_project_processes(root, failed)
+    print(
+        _paint(
+            f"[OK] Осиротевшие процессы проекта завершены: {terminated_children}.",
+            _GREEN,
+        ),
+        flush=True,
+    )
 
     resource_check_started = time.perf_counter()
     print(_paint("[02/04] Проверка освобождения ресурсов...", _CYAN), flush=True)
-    targets = _cleanup_targets(root)
-    total_bytes = sum(path.stat().st_size for path in targets if path.exists())
+    raise_if_cancelled()
+    targets = _cleanup_targets(root, failed)
+    raise_if_cancelled()
+    target_sizes = {}
+    for path in targets:
+        try:
+            target_sizes[path] = path.stat().st_size
+        except (FileNotFoundError, OSError):
+            # The deletion attempt remains authoritative; inventory errors do not
+            # prevent the remaining files from being processed.
+            target_sizes[path] = None
     resource_check_seconds = time.perf_counter() - resource_check_started
-    print(_paint(f"[OK] Проверка завершена за {resource_check_seconds:.2f} сек.", _GREEN), flush=True)
+    print(
+        _paint(f"[OK] Проверка завершена за {resource_check_seconds:.2f} сек.", _GREEN),
+        flush=True,
+    )
+
     print(_paint("[03/04] Перезапись и удаление целевых файлов...", _CYAN), flush=True)
     deletion_started = time.perf_counter()
-    total_units = total_bytes or len(targets) or 1
+    total_units = sum((size or 1) for size in target_sizes.values())
+    total_units = total_units or 1
     completed_units = 0
     removed = []
-    failed = []
+    retry_queue = list(targets)
 
     def report_progress(label: str, units: int) -> None:
         percent = min(99, int((completed_units + units) * 100 / total_units))
@@ -243,53 +446,97 @@ def cleanup_after_parent_exit(
             progress_callback(percent, label)
 
     _console_progress(0, "NEUROVIA / PROTOCOL ZERO — starting")
-    for path in targets:
-        try:
-            if not path.exists():
-                continue
+    max_passes = min(4, retry_count)
+    for pass_number in range(max_passes):
+        if not retry_queue:
+            break
+        if pass_number:
+            time.sleep(0.5)
+        pending = []
+        for path in retry_queue:
+            raise_if_cancelled()
             relative = path.relative_to(root).as_posix()
-            size = path.stat().st_size
-            if size:
+            try:
                 def on_chunk(written: int, _size: int, *, name=relative):
                     report_progress(f"Удаление {Path(name).name}", written)
-                for attempt in range(retry_count):
-                    try:
-                        _shred_and_remove(path, on_chunk)
-                        break
-                    except OSError:
-                        if attempt + 1 == retry_count:
-                            raise
-                        time.sleep(retry_delay)
-            else:
-                for attempt in range(retry_count):
-                    try:
-                        path.unlink(missing_ok=True)
-                        break
-                    except OSError:
-                        if attempt + 1 == retry_count:
-                            raise
-                        time.sleep(retry_delay)
-            removed.append({"path": relative, "size_bytes": size})
-            completed_units += size or 1
-            # Подробные размеры файлов записываем в журнал очистки, а не в консоль.
-        except Exception as exc:
-            failed.append({"path": str(path), "error": str(exc)})
-            logger.exception("Failed to process cleanup target: %s", path)
 
-    # Создаём новый каталог логов только после обработки всех старых журналов.
-    log_dir = root / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    fresh_log = log_dir / "panic_cleanup.log"
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        handlers=[logging.FileHandler(fresh_log, encoding="utf-8")],
-        force=True,
-    )
+                try:
+                    removed_size = _shred_and_remove(path, on_chunk)
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # Clear the read-only bit and retry this file immediately.
+                    try:
+                        os.chmod(path, path.stat().st_mode | stat.S_IWRITE)
+                    except FileNotFoundError:
+                        continue
+                    removed_size = _shred_and_remove(path, on_chunk)
+                removed.append({"path": relative, "size_bytes": removed_size})
+                completed_units += removed_size or 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                pending.append((path, exc))
+            except Exception as exc:
+                failed.append({
+                    "path": relative,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+                logger.exception("Failed to process cleanup target: %s", relative)
+        retry_queue = [path for path, _error in pending]
+        if pass_number + 1 == max_passes:
+            for path, error in pending:
+                failed.append({
+                    "path": path.relative_to(root).as_posix(),
+                    "error": f"{type(error).__name__}: {error}",
+                })
+                logger.warning(
+                    "Cleanup target remained unavailable after %s passes | path=%s",
+                    max_passes,
+                    path.relative_to(root).as_posix(),
+                )
+
+    _remove_empty_subdirectories(root, failed)
+
+    # A failure to create a fresh log must not discard completed deletion results.
+    fresh_log = None
+    log_handler = None
+    try:
+        log_dir = root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fresh_log = log_dir / "panic_cleanup.log"
+        log_handler = logging.FileHandler(fresh_log, encoding="utf-8")
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+            handlers=[log_handler],
+            force=True,
+        )
+    except Exception as exc:
+        if log_handler is not None:
+            log_handler.close()
+        failed.append({
+            "path": "logs/panic_cleanup.log",
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        logger.error(
+            "Could not create fresh cleanup log | error_type=%s",
+            type(exc).__name__,
+        )
+        fresh_log = None
+
     for item in removed:
-        logger.info("Removed file | path=%s | size_bytes=%s", item["path"], item["size_bytes"])
+        logger.info(
+            "Removed file | path=%s | size_bytes=%s",
+            item["path"],
+            item["size_bytes"],
+        )
     for item in failed:
-        logger.error("Cleanup failed | path=%s | error=%s", item["path"], item["error"])
+        logger.error(
+            "Cleanup failed | path=%s | error=%s",
+            item["path"],
+            item["error"],
+        )
     logger.info(
         "Cleanup finished: removed=%s failed=%s",
         len(removed),
@@ -303,15 +550,22 @@ def cleanup_after_parent_exit(
         "resource_check": resource_check_seconds,
         "deletion": deletion_seconds,
     }
-    final_percent = 100 if success else min(99, int(completed_units * 100 / total_units))
-    _console_progress(final_percent, "Очистка завершена" if success else "Очистка завершена с ошибками")
+    final_percent = (
+        100
+        if success
+        else min(99, int(completed_units * 100 / total_units))
+    )
+    _console_progress(
+        final_percent,
+        "Очистка завершена" if success else "Очистка завершена с ошибками",
+    )
     _finish_progress_line()
     return {
         "success": success,
         "removed": removed,
         "failed": failed,
         "total_bytes_removed": sum(item["size_bytes"] for item in removed),
-        "fresh_log": str(fresh_log),
+        "fresh_log": str(fresh_log) if fresh_log is not None else None,
         "timings": timings,
         "total_seconds": time.perf_counter() - operation_started,
     }
@@ -344,6 +598,33 @@ def _database_result(label: str, filename: str, removed: list, failed: list) -> 
     )
 
 
+def _category_result(label: str, prefix: str, removed: list, failed: list) -> str:
+    normalized_prefix = prefix.replace("\\", "/").rstrip("/")
+    is_directory = prefix.endswith("/")
+
+    def matches(item: dict) -> bool:
+        path = str(item.get("path", "")).replace("\\", "/")
+        return (
+            path == normalized_prefix or path.startswith(normalized_prefix + "/")
+            if is_directory
+            else path == normalized_prefix
+        )
+
+    removed_items = [item for item in removed if matches(item)]
+    failed_items = [item for item in failed if matches(item)]
+    removed_bytes = sum(item.get("size_bytes", 0) for item in removed_items)
+    if failed_items:
+        state = "частично обработана" if removed_items else "не обработана"
+    elif removed_items:
+        state = "удалена"
+    else:
+        state = "не обнаружена"
+    return (
+        f"• <b>{label}:</b> {state} "
+        f"(<code>{len(removed_items)}</code> файлов, {_format_size(removed_bytes)})"
+    )
+
+
 def _format_telegram_report(result: dict) -> str:
     removed = result.get("removed", [])
     failed = result.get("failed", [])
@@ -363,9 +644,14 @@ def _format_telegram_report(result: dict) -> str:
         "",
         status,
         "",
+        "Конфигурация (.env) сохранена; Neurovia готова к повторному запуску",
         "<b>Базы данных</b>",
         _database_result("Основная БД", "neurovia.sqlite3", removed, failed),
         _database_result("Музыкальный кэш", "music_cache.sqlite3", removed, failed),
+        "<b>Архивы и временные файлы</b>",
+        _category_result("Архив ежедневных отчётов", "storage/reports/", removed, failed),
+        _category_result("Временные медиафайлы", "temp/", removed, failed),
+        _category_result("Журналы", "logs/", removed, failed),
         "",
         "<b>Итоги операции</b>",
         f"• Удалено файлов: <code>{len(removed)}</code>",
@@ -390,12 +676,20 @@ def _format_telegram_report(result: dict) -> str:
             lines.append(f"• <code>{path}</code> — {error}")
         if len(failed) > 6:
             lines.append(f"… и ещё {len(failed) - 6} ошибок")
-    log_path = html.escape(str(result.get("fresh_log", "logs/panic_cleanup.log")))
+    fresh_log = result.get("fresh_log")
+    lines.append("")
+    if fresh_log:
+        lines.append(
+            f"📝 Подробный журнал: <code>{html.escape(str(fresh_log))}</code>"
+        )
+    else:
+        lines.append("⚠️ Локальный журнал создать не удалось.")
     lines.extend([
         "",
-        f"📝 Подробный журнал: <code>{log_path}</code>",
-        "",
-        "Данные обработаны. Основной бот и Control Manager оставлены остановленными.",
+        "Основной бот и Control Manager оставлены остановленными.",
+        "Системные переменные окружения, резервные копии и внешние хранилища не затрагиваются.",
+        "Перезапись файлов — best effort: SSD, snapshots и резервные копии могут сохранять остаточные копии.",
+        "Если ключи были раскрыты, отзови их у соответствующих провайдеров: удаление файла не аннулирует ключи.",
     ])
     return "\n".join(lines)
 
@@ -432,31 +726,53 @@ def main() -> int:
         )
     except CleanupCancelled:
         if args.cancel_file is not None:
-            args.cancel_file.unlink(missing_ok=True)
+            try:
+                args.cancel_file.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove cleanup cancellation marker.")
         print(_paint("[CANCELLED] Очистка отменена. Данные сохранены.", _YELLOW), flush=True)
         _pause_console()
         return 2
     except Exception as exc:
-        root.joinpath("logs").mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(
-            filename=root / "logs" / "panic_cleanup.log",
-            level=logging.ERROR,
-            format="%(asctime)s | %(levelname)s | %(message)s",
-            force=True,
-        )
-        logger.exception("Emergency cleanup worker failed.")
-        failure_report = (
-            "☢️ <b>NEUROVIA · PROTOCOL ZERO</b>\n\n"
-            "❌ <b>ОЧИСТКА НЕ ЗАВЕРШЕНА</b>\n"
-            f"Тип ошибки: <code>{html.escape(type(exc).__name__)}</code>\n"
-            "Детали сохранены в локальном журнале: "
-            "<code>logs/panic_cleanup.log</code>.\n\n"
-            "Не запускай Neurovia до проверки состояния данных."
-        )
+        fresh_log = None
+        try:
+            log_path = root / "logs" / "panic_cleanup.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            logging.basicConfig(
+                filename=log_path,
+                level=logging.ERROR,
+                format="%(asctime)s | %(levelname)s | %(message)s",
+                force=True,
+            )
+            fresh_log = log_path
+            logger.exception("Emergency cleanup worker failed.")
+        except Exception as log_exc:
+            logger.error(
+                "Emergency cleanup failed and local logging is unavailable | "
+                "cleanup_error_type=%s | log_error_type=%s",
+                type(exc).__name__,
+                type(log_exc).__name__,
+            )
+        failure_lines = [
+            "☢️ <b>NEUROVIA · PROTOCOL ZERO</b>",
+            "",
+            "❌ <b>ОЧИСТКА ПРЕРВАНА — СОСТОЯНИЕ ДАННЫХ ТРЕБУЕТ ПРОВЕРКИ</b>",
+            f"Тип ошибки: <code>{html.escape(type(exc).__name__)}</code>",
+        ]
+        if fresh_log is not None:
+            failure_lines.append("Детали сохранены: <code>logs/panic_cleanup.log</code>.")
+        else:
+            failure_lines.append("Локальный журнал создать не удалось.")
+        failure_lines.extend([
+            "",
+            "Операция могла успеть удалить часть файлов. Не запускай Neurovia до проверки.",
+        ])
+        failure_report = "\n".join(failure_lines)
         sent = _send_telegram_report(root, failure_report)
         logger.error("Failure notification sent=%s", sent)
         print(_paint("\n[FAILED] Cleanup worker could not complete.", _RED), flush=True)
-        print(_paint(f"Новый журнал: {root / 'logs' / 'panic_cleanup.log'}", _GRAY), flush=True)
+        if fresh_log is not None:
+            print(_paint(f"Новый журнал: {fresh_log}", _GRAY), flush=True)
         _pause_console()
         return 1
 

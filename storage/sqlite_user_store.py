@@ -60,10 +60,20 @@ class SQLiteUserStore:
                     user_id TEXT PRIMARY KEY,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL,
-                    start_count INTEGER NOT NULL CHECK (start_count >= 1)
+                    start_count INTEGER NOT NULL CHECK (start_count >= 1),
+                    first_source TEXT,
+                    last_source TEXT
                 )
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "first_source" not in columns:
+                connection.execute("ALTER TABLE users ADD COLUMN first_source TEXT")
+            if "last_source" not in columns:
+                connection.execute("ALTER TABLE users ADD COLUMN last_source TEXT")
 
     @staticmethod
     def _row_to_user(row: sqlite3.Row) -> UserStats:
@@ -124,6 +134,8 @@ class SQLiteUserStore:
         self,
         user_id: int | str,
         mutator: Callable[[UserStats | None], tuple[UserStats, _ResultT]],
+        *,
+        source: str | None = None,
     ) -> _ResultT:
         """Атомарно изменяет одну запись пользователя в транзакции."""
         with self._connection() as connection:
@@ -140,21 +152,28 @@ class SQLiteUserStore:
             current = self._row_to_user(row) if row is not None else None
             updated, result = mutator(current)
             self._validate_user(updated)
+            first_source = source if current is None else None
 
             connection.execute(
                 """
-                INSERT INTO users (user_id, first_seen, last_seen, start_count)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO users (
+                    user_id, first_seen, last_seen, start_count, first_source, last_source
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     first_seen = excluded.first_seen,
                     last_seen = excluded.last_seen,
-                    start_count = excluded.start_count
+                    start_count = excluded.start_count,
+                    first_source = COALESCE(users.first_source, excluded.first_source),
+                    last_source = COALESCE(excluded.last_source, users.last_source)
                 """,
                 (
                     str(user_id),
                     updated["first_seen"],
                     updated["last_seen"],
                     updated["start_count"],
+                    first_source,
+                    source,
                 ),
             )
             return result

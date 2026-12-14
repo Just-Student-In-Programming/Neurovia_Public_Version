@@ -199,3 +199,25 @@
 ## 8. Обновление документа
 
 При изменении команды, кнопки, пользовательского сценария, источника данных или ограничения обновляй этот каталог в том же изменении, что и реализацию. Для точных деталей конфигурации используй [CONFIGURATION.md](CONFIGURATION.md), для инженерных контрактов — [DEVELOPMENT.md](DEVELOPMENT.md).
+
+
+## Ежедневная аналитика и отчёты
+
+- Ежедневный отчёт формируется за предыдущие календарные сутки в часовом поясе бота.
+- В админ-группу отправляются краткая сводка и JSON-снимок в `storage/reports/daily-YYYY-MM-DD.json`.
+- Отчёт включает учтённые AI-запросы, пользователей, токены по типам операций и моделям, использование AI-функций и первые источники регистрации через `/start <source>`.
+- Файлы и дневные агрегаты хранятся 90 дней; очередь недоставленных отчётов сохраняется до подтверждённой доставки.
+- Счётчики модерации пока не входят в отчёт: исторические события не сохраняются в виде точных дневных агрегатов.
+
+
+## Product metrics and daily reports
+
+The daily administrator digest includes AI request outcomes, token usage by operation/model, first-touch acquisition sources, per-feature AI outcomes, and exact moderation counters (mutes, new permanent blocks, and recorded request rejections). Product outcome counters also cover music search, lyrics lookup, music downloads, and voice-based music recognition. Aggregates and JSON snapshots are retained for 90 days; pending report days are protected from pruning until delivery succeeds. No user message or media content is stored in the report data.
+
+
+### Отчёт об активности во время простоя
+
+- После запуска формируется отдельный отчёт по updates, накопившимся за время недоступности бота.
+- При нулевой активности отправляется явное сообщение «За время простоя обращений не было».
+- Отчёт сохраняется в SQLite до отправки; недоставленные отчёты повторяются каждые 5 минут и восстанавливаются после перезапуска.
+- Тексты сообщений и медиа в отчёте не сохраняются.

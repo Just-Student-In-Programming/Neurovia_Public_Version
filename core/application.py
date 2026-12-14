@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+import uuid
 
 import config
 from telebot import TeleBot
@@ -53,6 +54,8 @@ class Application:
         sqlite_maintenance=None,
         is_user_blocked=None,
         user_repository=None,
+        daily_report_service=None,
+        pending_activity_report_service=None,
     ):
         self.bot = bot
         self.groq_client = groq_client
@@ -61,6 +64,8 @@ class Application:
         self.sqlite_maintenance = sqlite_maintenance
         self.is_user_blocked = is_user_blocked
         self.user_repository = user_repository
+        self.daily_report_service = daily_report_service
+        self.pending_activity_report_service = pending_activity_report_service
         self.cancel_music_search = cancel_music_search
         self.terminal_console = terminal_console
 
@@ -251,7 +256,7 @@ class Application:
         queue_drained: bool,
     ) -> None:
         """Sends an aggregate-only startup report to the configured admin chat."""
-        if not activity["users"]:
+        if not activity["users"] and self.pending_activity_report_service is None:
             return
         if not config.ADMIN_CHAT_ID:
             logger.warning(
@@ -280,15 +285,18 @@ class Application:
                     else new_users
                 ).append(user_data)
 
-        lines = [
-            "📊 Neurovia — активность во время простоя",
-            f"Уникальных людей: {len(activity['users'])}",
-            f"Новых (не зарегистрированы): {len(new_users)}",
-            f"Зарегистрированных: {len(registered)}",
-            f"Всего взаимодействий: {activity['total']}",
-            f"Сообщений и команд: {activity['messages']}",
-            f"Нажатий inline-кнопок: {activity['callbacks']}",
-        ]
+        lines = ["📊 Neurovia — активность во время простоя"]
+        if not activity["users"]:
+            lines.append("За время простоя обращений не было.")
+        else:
+            lines.extend([
+                f"Уникальных людей: {len(activity['users'])}",
+                f"Новых (не зарегистрированы): {len(new_users)}",
+                f"Зарегистрированных: {len(registered)}",
+                f"Всего взаимодействий: {activity['total']}",
+                f"Сообщений и команд: {activity['messages']}",
+                f"Нажатий inline-кнопок: {activity['callbacks']}",
+            ])
         if unknown:
             lines.append(f"Статус регистрации не удалось определить: {len(unknown)}")
         if not queue_drained:
@@ -348,6 +356,22 @@ class Application:
             current_length += line_length
         if current_lines:
             chunks.append("\n".join(current_lines))
+
+        if self.pending_activity_report_service is not None:
+            report_id = uuid.uuid4().hex
+            try:
+                self.pending_activity_report_service.enqueue(report_id, chunks)
+            except Exception:
+                logger.exception(
+                    "startup.pending_activity_report_persist_failed | report_id=%s",
+                    report_id,
+                )
+                return
+            logger.info(
+                "pending_activity_report.created | report_id=%s | users=%s | interactions=%s",
+                report_id, len(activity["users"]), activity["total"],
+            )
+            return
 
         for chunk_index, chunk in enumerate(chunks, start=1):
             try:
@@ -587,6 +611,13 @@ class Application:
         pending_updates_flushed = False
 
         try:
+            # Workers are part of the protected startup lifecycle: if a later
+            # component fails to start, already-started workers are stopped in finally.
+            if self.daily_report_service is not None:
+                self.daily_report_service.start()
+            if self.pending_activity_report_service is not None:
+                self.pending_activity_report_service.start()
+
             self._lifecycle_client.start(credentials=lifecycle_credentials)
             if self._startup_cancelled():
                 return
@@ -657,6 +688,19 @@ class Application:
                     self._shutdown_event.wait(5)
 
         finally:
+            report_workers_stopped = True
+            if self.pending_activity_report_service is not None:
+                result = self._shutdown_component(
+                    "Pending activity report worker",
+                    self.pending_activity_report_service.stop,
+                )
+                report_workers_stopped = result is not False and report_workers_stopped
+            if self.daily_report_service is not None:
+                result = self._shutdown_component(
+                    "Daily report worker",
+                    self.daily_report_service.stop,
+                )
+                report_workers_stopped = result is not False and report_workers_stopped
             if polling_monitor is not None:
                 polling_monitor.close()
             self._shutdown_component("Lifecycle IPC", self._lifecycle_client.stop)
@@ -672,17 +716,21 @@ class Application:
             console_logger.info("Начато штатное завершение Neurovia.")
 
             stop_bot = getattr(self.bot, "stop_bot", None)
-            if callable(stop_bot):
+            if callable(stop_bot) and report_workers_stopped:
                 telegram_shutdown_result = self._shutdown_component(
                     "Telegram bot and worker pool",
                     stop_bot,
                 )
             else:
+                # A report worker may still be using the bot's HTTP client.
+                # Stop polling, but keep the bot and dependent resources open.
                 telegram_shutdown_result = self._shutdown_component(
                     "Telegram polling",
                     self.bot.stop_polling,
                 )
-            telegram_workers_stopped = telegram_shutdown_result is not False
+            telegram_workers_stopped = (
+                telegram_shutdown_result is not False and report_workers_stopped
+            )
 
             music_workers_stopped = True
             if self.cancel_music_search is not None:
@@ -697,13 +745,17 @@ class Application:
 
             if not telegram_workers_stopped or not music_workers_stopped:
                 logger.critical(
-                    "Telegram or background music workers did not stop cleanly; "
+                    "Telegram, report, or background music workers did not stop cleanly; "
                     "dependent services and clients will remain open to avoid use-after-close."
                 )
                 console_logger.error(
-                    "Остановка зависимостей отложена: фоновые музыкальные задачи ещё работают."
+                    "Остановка зависимостей отложена: фоновые отчёты или музыкальные задачи ещё работают."
                 )
-            dependencies_stopped = telegram_workers_stopped and music_workers_stopped
+            dependencies_stopped = (
+                telegram_workers_stopped
+                and music_workers_stopped
+                and report_workers_stopped
+            )
 
             if dependencies_stopped and self.ai_service is not None:
                 ai_shutdown_result = self._shutdown_component(

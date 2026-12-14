@@ -2,6 +2,7 @@
 
 import logging
 import random
+import re
 
 from collections.abc import Callable
 from telebot import types
@@ -116,7 +117,28 @@ def register_user_handlers(
             return
 
         user_id = str(actor_id)
-        status, updated = user_repository.register_start(user_id)
+        parts = (getattr(message, "text", "") or "").split(maxsplit=1)
+        payload = parts[1].strip() if len(parts) > 1 else ""
+        source_aliases = {
+            "tiktok": "tiktok",
+            "yt": "youtube",
+            "youtube": "youtube",
+            "instagram": "instagram",
+            "telegram": "telegram",
+            "referral": "referral",
+        }
+        source = (
+            source_aliases.get(payload.casefold())
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", payload)
+            else None
+        )
+        if source is None:
+            status, updated = user_repository.register_start(user_id)
+        else:
+            status, updated = user_repository.register_start(
+                user_id,
+                source=source,
+            )
 
         if status == "new":
             welcome_text = "Привет! не стоило тебе этого делать..."

@@ -33,6 +33,10 @@ def test_bootstrap_scrubs_lifecycle_credentials_before_external_program_checks(
     ), patch.object(bootstrap, "LyricsService"), patch.object(
         bootstrap, "MusicService"
     ), patch.object(
+        bootstrap, "DailyReportService"
+    ) as daily_report_class, patch.object(
+        bootstrap, "PendingActivityReportService"
+    ) as pending_activity_report_class, patch.object(
         bootstrap, "register_handlers", return_value=MagicMock()
     ), patch.object(bootstrap, "AIService") as ai_service_class, patch.object(
         bootstrap, "Application"
@@ -46,6 +50,14 @@ def test_bootstrap_scrubs_lifecycle_credentials_before_external_program_checks(
     assert (
         application_class.call_args.kwargs["ai_service"]
         is ai_service_class.return_value
+    )
+    assert (
+        application_class.call_args.kwargs["daily_report_service"]
+        is daily_report_class.return_value
+    )
+    assert (
+        application_class.call_args.kwargs["pending_activity_report_service"]
+        is pending_activity_report_class.return_value
     )
 
 
@@ -67,8 +79,8 @@ def test_create_application_closes_partial_services_when_registration_fails(
     ), patch.object(bootstrap, "HistoryRepository"), patch.object(
         bootstrap, "LyricsService"
     ), patch.object(bootstrap, "MusicService", return_value=music_service), patch.object(
-        bootstrap, "AIService"
-    ) as ai_service_class, patch.object(
+        bootstrap, "DailyReportService"
+    ), patch.object(bootstrap, "AIService") as ai_service_class, patch.object(
         bootstrap, "register_handlers", side_effect=expected_error
     ):
         try:

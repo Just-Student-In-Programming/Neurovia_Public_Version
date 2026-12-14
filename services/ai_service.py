@@ -12,7 +12,7 @@ from groq import Groq
 from groq.types.chat import ChatCompletionMessageParam
 
 import config
-from prompts.base import BASE_PERSONALITY
+from prompts.base import BASE_PERSONALITY, RUNTIME_CAPABILITIES
 from prompts.examples import STYLE_EXAMPLES, EXAMPLES_INSTRUCTION
 from prompts.roles import ROLE_PROMPTS
 from prompts.rules import GLOBAL_RULES
@@ -21,6 +21,8 @@ from services.role_router import RoleRouter
 from services.history_compactor import HistoryCompactor
 from storage.history_repository import HistoryRepository
 from services.groq_usage import chat_completion
+from core.time_utils import now_local
+from core.timezone_config import BOT_TIMEZONE_NAME
 
 logger = logging.getLogger("ai.service")
 
@@ -109,11 +111,13 @@ class AIService:
         self,
         role: str,
         long_term_context: dict | None = None,
+        chat_type: str = "private",
     ) -> str:
         role_prompt = ROLE_PROMPTS.get(role, ROLE_PROMPTS["friend"])
         parts = [
             BASE_PERSONALITY,
             GLOBAL_RULES,
+            RUNTIME_CAPABILITIES,
             f"ACTIVE ROLE:\n{role_prompt}",
         ]
 
@@ -144,6 +148,39 @@ class AIService:
         examples = self._build_examples()
         if examples:
             parts.extend([EXAMPLES_INSTRUCTION, examples])
+
+        # Keep volatile context last so the stable prompt prefix remains reusable.
+        current_time = now_local()
+        weekdays = (
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота",
+            "воскресенье",
+        )
+        utc_offset = current_time.strftime("%z")
+        utc_offset = (
+            f"UTC{utc_offset[:3]}:{utc_offset[3:]}"
+            if len(utc_offset) == 5
+            else f"UTC{utc_offset}"
+        )
+        timezone_label = (
+            "MSK"
+            if BOT_TIMEZONE_NAME == "Europe/Moscow"
+            else current_time.tzname() or BOT_TIMEZONE_NAME
+        )
+        normalized_chat_type = (
+            chat_type if chat_type in {"private", "group"} else "unknown"
+        )
+        parts.append(
+            "CURRENT TIME (authoritative runtime context):\n"
+            f"{current_time:%Y-%m-%d %H:%M} "
+            f"({timezone_label}, {utc_offset}); "
+            f"день недели: {weekdays[current_time.weekday()]}.\n"
+            f"Тип чата: {normalized_chat_type}."
+        )
 
         return "\n\n".join(parts)
 
@@ -657,7 +694,11 @@ class AIService:
             )
 
         long_term_context = self.history_compactor.get_context(chat_id, actor_id)
-        system_prompt = self._build_system_prompt(detected_role, long_term_context)
+        system_prompt = self._build_system_prompt(
+            detected_role,
+            long_term_context,
+            chat_type="group" if chat_id < 0 else "private",
+        )
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": system_prompt}
         ]

@@ -882,3 +882,41 @@ def test_typing_workers_are_bounded_when_telegram_action_stalls(monkeypatch):
     third_stop.set()
     third.join(timeout=1)
     assert not third.is_alive()
+
+
+def test_ai_metrics_normalize_chat_and_sticker_feature_names(monkeypatch):
+    """Daily product reports use stable public feature categories."""
+    recorded = []
+
+    class FakeMetrics:
+        def record_request(self, status, user_id, *, feature=None):
+            recorded.append((status, user_id, feature))
+
+    class InvalidAIService:
+        def generate(self, **_kwargs):
+            return SimpleNamespace(action="unsupported", text=None, role=None)
+
+    monkeypatch.setattr(
+        common,
+        "start_context_thread",
+        lambda *_args, **_kwargs: FakeThread(),
+    )
+    monkeypatch.setattr(common, "set_current_user", lambda *_args: object())
+    monkeypatch.setattr(common, "reset_current_user", lambda *_args: None)
+    monkeypatch.setattr(
+        common,
+        "get_runtime_metrics",
+        lambda: FakeMetrics(),
+    )
+
+    for request_type in ("text", "sticker"):
+        common.process_ai_message(
+            FakeBot(),
+            InvalidAIService(),
+            chat_id=123,
+            user_text="test",
+            actor_id=456,
+            request_type=request_type,
+        )
+
+    assert [item[2] for item in recorded] == ["chat", "photo"]

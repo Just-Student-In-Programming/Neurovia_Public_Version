@@ -12,6 +12,7 @@ from time import monotonic
 from pathlib import Path
 from typing import Any
 
+from core.timezone_config import BOT_TZ
 from storage.sqlite_connection import connect_database
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,17 @@ class SQLiteModerationStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_moderation_users_last_activity
                 ON moderation_users(last_activity_at)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS moderation_daily_stats (
+                    day TEXT PRIMARY KEY,
+                    mutes INTEGER NOT NULL DEFAULT 0 CHECK (mutes >= 0),
+                    blocks INTEGER NOT NULL DEFAULT 0 CHECK (blocks >= 0),
+                    spam_rejections INTEGER NOT NULL DEFAULT 0
+                        CHECK (spam_rejections >= 0)
+                )
                 """
             )
             connection.execute(
@@ -265,6 +277,25 @@ class SQLiteModerationStore:
     def _stamp(cls, now: datetime | None = None) -> str:
         return cls._now(now).isoformat(timespec="microseconds")
 
+    @staticmethod
+    def _record_daily_counter(
+        connection: sqlite3.Connection,
+        counter: str,
+        timestamp: datetime,
+    ) -> None:
+        """Increment one allowlisted moderation event in its local calendar day."""
+        if counter not in {"mutes", "blocks", "spam_rejections"}:
+            raise ValueError("unsupported moderation daily counter")
+        day = timestamp.astimezone(BOT_TZ).date().isoformat()
+        connection.execute(
+            f"""
+            INSERT INTO moderation_daily_stats (day, {counter})
+            VALUES (?, 1)
+            ON CONFLICT(day) DO UPDATE SET {counter} = {counter} + 1
+            """,
+            (day,),
+        )
+
     @classmethod
     def _ensure_user(
         cls,
@@ -356,9 +387,37 @@ class SQLiteModerationStore:
                 "DELETE FROM moderation_attempts WHERE attempted_at < ?",
                 (attempts_cutoff,),
             ).rowcount
+            daily_cutoff = (
+                current.astimezone(BOT_TZ).date()
+                - timedelta(days=90 - 1)
+            ).isoformat()
+            report_queue_exists = connection.execute(
+                """
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'runtime_daily_reports'
+                """
+            ).fetchone()
+            if report_queue_exists:
+                daily_stats = connection.execute(
+                    """
+                    DELETE FROM moderation_daily_stats
+                    WHERE day < ?
+                      AND day NOT IN (
+                          SELECT report_day FROM runtime_daily_reports
+                          WHERE status IN ('pending', 'sending')
+                      )
+                    """,
+                    (daily_cutoff,),
+                ).rowcount
+            else:
+                daily_stats = connection.execute(
+                    "DELETE FROM moderation_daily_stats WHERE day < ?",
+                    (daily_cutoff,),
+                ).rowcount
         return {
             "user_events": max(0, events),
             "attempts": max(0, attempts),
+            "daily_stats": max(0, daily_stats),
         }
 
     def _maybe_prune_retention(self, *, now: datetime | None = None) -> None:
@@ -378,11 +437,12 @@ class SQLiteModerationStore:
             self._last_retention_prune = current_monotonic
         try:
             deleted = self.prune_retention(now=now)
-            if deleted["user_events"] or deleted["attempts"]:
+            if any(deleted.values()):
                 logger.info(
-                    "[MODERATION][RETENTION] user_events=%s attempts=%s",
+                    "[MODERATION][RETENTION] user_events=%s attempts=%s daily_stats=%s",
                     deleted["user_events"],
                     deleted["attempts"],
+                    deleted["daily_stats"],
                 )
         except (OSError, sqlite3.Error):
             with self._retention_lock:
@@ -610,6 +670,7 @@ class SQLiteModerationStore:
                     "INSERT INTO moderation_mutes (user_id, username, muted_at, mute_until, trigger_rejections, mute_seconds) VALUES (?, ?, ?, ?, ?, ?)",
                     (user_id, user["username"], stamp, until, count, mute_seconds),
                 )
+                self._record_daily_counter(connection, "mutes", current)
                 connection.execute(
                     "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
                     (until, user_id),
@@ -754,6 +815,11 @@ class SQLiteModerationStore:
                 )
                 warning = False
 
+            self._record_daily_counter(
+                connection,
+                "spam_rejections",
+                current,
+            )
             return {
                 "status": "warning" if warning else "aggregated",
                 "warning": warning,
@@ -854,6 +920,7 @@ class SQLiteModerationStore:
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (user_id, user["username"], stamp, until, count_60s, mute_seconds),
                 )
+                self._record_daily_counter(connection, "mutes", current)
                 connection.execute(
                     "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
                     (until, user_id),
@@ -873,6 +940,7 @@ class SQLiteModerationStore:
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (user_id, user["username"], stamp, until, count_60s, mute_seconds),
                 )
+                self._record_daily_counter(connection, "mutes", current)
                 connection.execute(
                     "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
                     (until, user_id),
@@ -1017,6 +1085,7 @@ class SQLiteModerationStore:
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (user_id, user["username"], stamp, until, count_60s, mute_seconds),
                 )
+                self._record_daily_counter(connection, "mutes", current)
                 connection.execute(
                     "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
                     (until, user_id),
@@ -1037,6 +1106,7 @@ class SQLiteModerationStore:
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (user_id, user["username"], stamp, until, count_60s, mute_seconds),
                 )
+                self._record_daily_counter(connection, "mutes", current)
                 connection.execute(
                     "UPDATE moderation_users SET mute_until = ? WHERE user_id = ?",
                     (until, user_id),
@@ -1091,6 +1161,11 @@ class SQLiteModerationStore:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._ensure_user(connection, user_id, None, self._now(now))
+            previous = connection.execute(
+                "SELECT is_blocked FROM moderation_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            was_blocked = bool(previous and previous["is_blocked"])
             connection.execute(
                 """
                 UPDATE moderation_users
@@ -1099,6 +1174,12 @@ class SQLiteModerationStore:
                 """,
                 (int(blocked), timestamp if blocked else None, admin_id if blocked else None, user_id),
             )
+            if blocked and not was_blocked:
+                self._record_daily_counter(
+                    connection,
+                    "blocks",
+                    self._now(now),
+                )
             connection.execute(
                 "INSERT INTO moderation_admin_actions(user_id,admin_id,action,created_at) VALUES(?,?,?,?)",
                 (user_id, admin_id, "block" if blocked else "unblock", timestamp),

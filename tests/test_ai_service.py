@@ -899,3 +899,22 @@ def test_text_safety_refusal_is_replaced_with_russian_fallback(monkeypatch):
         "Не могу ответить на этот запрос в таком виде. "
         "Переформулируй или уточни задачу."
     )
+
+
+
+def test_system_prompt_appends_moscow_time_weekday_and_chat_type(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    fixed_now = datetime(
+        2026, 12, 13, 14, 5, tzinfo=ZoneInfo("Europe/Moscow")
+    )
+    monkeypatch.setattr("services.ai_service.now_local", lambda: fixed_now)
+
+    prompt = make_service()._build_system_prompt("friend", chat_type="group")
+
+    assert "2026-12-13 14:05 (MSK, UTC+03:00)" in prompt
+    assert "день недели: воскресенье." in prompt
+    assert "Тип чата: group." in prompt
+    assert prompt.rfind("CURRENT TIME") > prompt.rfind("ACTIVE ROLE")
+    assert prompt.endswith("Тип чата: group.")

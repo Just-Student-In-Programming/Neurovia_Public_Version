@@ -110,6 +110,8 @@ storage/cache/
 # User data in JSON format
 /storage/data/*.json
 
+storage/reports/
+
 # SQLite databases
 /storage/data/*.db
 /storage/data/*.db-*
