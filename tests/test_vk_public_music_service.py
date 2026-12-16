@@ -171,9 +171,19 @@ def test_music_search_uses_vk_only_after_other_providers_find_nothing(monkeypatc
                 max_results=5,
             )
 
-        assert results == [{
-            **expected[0],
-            "matched_song": "Example Artist — Night Drive",
+        assert len(results) == 1
+        assert results[0]["title"] == "Night Drive"
+        assert results[0]["artist"] == "Example Artist"
+        assert results[0]["url"] == "https://vk.com/wall-123_456"
+        assert results[0]["duration"] == 185
+        assert results[0]["source"] == "VK"
+        assert results[0]["matched_song"] == "Example Artist — Night Drive"
+        assert expected == [{
+            "title": "Night Drive",
+            "artist": "Example Artist",
+            "url": "https://vk.com/wall-123_456",
+            "duration": 185,
+            "source": "VK",
         }]
         vk_search.assert_called_once_with(
             "Example Artist",

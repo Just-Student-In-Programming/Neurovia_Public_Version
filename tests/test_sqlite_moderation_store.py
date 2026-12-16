@@ -549,3 +549,84 @@ def test_daily_moderation_counters_record_mutes_blocks_and_rejections(tmp_path):
         "blocks": 1,
         "spam_rejections": 1,
     }
+
+
+def test_monthly_admin_filter_includes_ids_without_activity_or_profile(tmp_path):
+    store = make_store(tmp_path)
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+    store.record_user_event(101, event_key="admin-active", now=now)
+
+    admins = store.list_monthly_users(
+        limit=10,
+        days=30,
+        now=now,
+        only_user_ids={101, 202, 303},
+    )
+
+    assert {item["user_id"] for item in admins} == {101, 202, 303}
+    inactive = next(item for item in admins if item["user_id"] == 202)
+    assert inactive["last_seen_at"] is None
+    assert inactive["total_messages"] == 0
+    assert store.count_monthly_users(
+        days=30, now=now, only_user_ids={101, 202, 303}
+    ) == 3
+    assert store.list_monthly_users(
+        days=30, now=now, exclude_user_ids={101}
+    ) == []
+
+
+def test_record_activity_returns_retry_after_before_limit_is_exceeded(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    first = store.record_activity(
+        700, action="text", limit=5, warning_at=2, now=start,
+    )
+    warning = store.record_activity(
+        700, action="text", limit=5, warning_at=2,
+        now=start + timedelta(seconds=18),
+    )
+
+    assert first["retry_after"] == 60.0
+    assert warning["allowed"] is True
+    assert warning["warning"] is True
+    assert warning["retry_after"] == 42.0
+
+
+def test_reclassify_activity_returns_retry_after_from_oldest_target_slot(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    store.record_activity(701, action="music", limit=5, now=start)
+    source = store.record_activity(
+        701, action="text", limit=5, now=start + timedelta(seconds=18),
+    )
+
+    result = store.reclassify_activity(
+        701,
+        source_action="text",
+        action="music",
+        timestamp=source["timestamp"],
+        limit=5,
+        warning_at=2,
+        now=start + timedelta(seconds=18),
+    )
+
+    assert result["allowed"] is True
+    assert result["retry_after"] == 42.0
+
+
+def test_eighth_incoming_attempt_returns_retry_after_from_oldest_attempt(tmp_path):
+    store = make_store(tmp_path)
+    start = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    results = [
+        store.record_incoming_attempt(
+            702,
+            attempt_key=f"attempt:{index}",
+            now=start + timedelta(seconds=index),
+        )
+        for index in range(8)
+    ]
+
+    assert results[-1]["status"] == "warn_8"
+    assert results[-1]["retry_after"] == 53.0

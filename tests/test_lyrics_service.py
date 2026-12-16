@@ -2,6 +2,9 @@ import os
 import time
 from types import SimpleNamespace
 
+import requests
+import pytest
+
 os.environ.setdefault("TELEGRAM_TOKEN", "test-telegram-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
@@ -45,6 +48,39 @@ class FakeGenius:
         return {"sections": []}
 
 
+@pytest.mark.parametrize(
+    "network_error",
+    [
+        requests.Timeout("Genius is unavailable"),
+        requests.ConnectionError("Genius connection failed"),
+        TimeoutError("Genius request timed out"),
+    ],
+)
+def test_genius_verification_stops_after_first_network_failure(network_error):
+    class TimeoutGenius:
+        def __init__(self):
+            self.calls = []
+
+        def search_song(self, title, artist):
+            self.calls.append((title, artist))
+            raise network_error
+
+    candidates = [
+        {"artist": f"Artist {index}", "title": f"Track {index}", "url": ""}
+        for index in range(5)
+    ]
+    genius = TimeoutGenius()
+
+    verified = LyricsService()._verify_lyric_candidates(
+        genius,
+        candidates,
+        ["some lyric fragment"],
+    )
+
+    assert verified == []
+    assert genius.calls == [(candidates[0]["title"], candidates[0]["artist"])]
+
+
 def test_lyric_phrase_does_not_mix_in_title_search_results(monkeypatch):
     fake_genius = FakeGenius()
     monkeypatch.setattr(lyrics_module.config, "GENIUS_TOKEN", "test-token")
@@ -78,6 +114,45 @@ def test_lyric_phrase_with_no_lyric_hits_returns_no_candidates(monkeypatch):
     assert result is None
     assert fake_genius.title_search_calls == 0
     assert fake_genius.artist_search_calls == 0
+
+
+@pytest.mark.parametrize("query", ["Lil Peep Star Shopping", "Кишлак Слезы", "Моя песня"])
+def test_short_song_query_skips_llm_and_keeps_full_title(monkeypatch, query):
+    calls = []
+    monkeypatch.setattr(
+        lyrics_module,
+        "chat_completion",
+        lambda *_args, **_kwargs: calls.append(True),
+    )
+    service = LyricsService(client=object())
+
+    terms = service._parse_song_query(query)
+
+    assert terms["track_name"] == query
+    assert terms["artist_name"] is None
+    assert terms["lyric_fragment"] is None
+    assert calls == []
+
+
+def test_conversational_lyric_marker_still_uses_llm(monkeypatch):
+    calls = []
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content='{"track_name":null,"artist_name":null,"lyric_fragment":"строчка из песни"}'
+            )
+        )]
+    )
+    monkeypatch.setattr(
+        lyrics_module,
+        "chat_completion",
+        lambda *_args, **_kwargs: calls.append(True) or response,
+    )
+    service = LyricsService(client=object())
+
+    service._parse_song_query("найди текст песни")
+
+    assert calls == [True]
 
 
 def test_short_title_query_can_still_use_title_search(monkeypatch):
@@ -599,7 +674,7 @@ def test_lyric_match_supports_english_phrases():
     )
 
 
-def test_lyric_verification_checks_at_most_five_candidates():
+def test_lyric_verification_checks_at_most_eight_candidates():
     class CountingGenius:
         def __init__(self):
             self.calls = []
@@ -621,7 +696,7 @@ def test_lyric_verification_checks_at_most_five_candidates():
     )
 
     assert verified == []
-    assert len(genius.calls) == 5
+    assert len(genius.calls) == 8
 
 
 def test_lyric_search_limits_clues_and_long_phrase_variants(monkeypatch):
@@ -762,10 +837,8 @@ def test_lrclib_song_lookup_returns_and_caches_lyric_payload(monkeypatch):
     monkeypatch.setattr(
         lyrics_module,
         "chat_completion",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(
-                content='{"track_name":"Nightcall","artist_name":"Kavinsky","lyric_fragment":null}'
-            ))]
+        lambda *_args, **_kwargs: pytest.fail(
+            "Short title/artist queries must not invoke the classifier."
         ),
     )
 
@@ -791,10 +864,7 @@ def test_lrclib_song_lookup_returns_and_caches_lyric_payload(monkeypatch):
     assert found["plainLyrics"] == record["plainLyrics"]
     assert found["syncedLyrics"] is None
     assert cache.get_lyrics_record(77)["plainLyrics"] == record["plainLyrics"]
-    assert calls[0][1]["params"] == {
-        "track_name": "Nightcall",
-        "artist_name": "Kavinsky",
-    }
+    assert calls[0][1]["params"] == {"q": "Nightcall Kavinsky"}
     assert "Neurovia/1.0" in calls[0][1]["headers"]["User-Agent"]
     assert not service._result_cache
 
@@ -2224,3 +2294,11 @@ def test_find_lyrics_record_skips_classifier_when_cancelled_before_dispatch(
 
     assert result is None
     assert calls >= 3
+
+
+
+def test_significant_lyric_words_preserves_short_numbers():
+    assert lyrics_module._significant_lyric_words("ей было 40") == [
+        "было",
+        "40",
+    ]

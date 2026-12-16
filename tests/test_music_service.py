@@ -326,6 +326,148 @@ def test_yt_dlp_does_not_depend_on_remote_github_ejs_download():
         service.shutdown()
 
     assert "remote_components" not in options
+    assert options["extractor_args"]["youtube"]["player_client"] == [
+        "android_vr",
+        "web",
+    ]
+
+
+def test_ydl_options_preserve_explicit_youtube_player_clients():
+    service = MusicService()
+    options = {
+        "extractor_args": {
+            "youtube": {"player_client": ["web_safari"]},
+        },
+    }
+    try:
+        configured = service._build_ydl_options(options)
+    finally:
+        service.shutdown()
+
+    assert configured["extractor_args"]["youtube"]["player_client"] == [
+        "web_safari",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "url"),
+    [
+        ("_search_youtube", "https://www.youtube.com/watch?v=short-track"),
+        ("_search_soundcloud", "https://soundcloud.com/artist/short-track"),
+    ],
+)
+def test_provider_search_accepts_tracks_between_25_and_39_seconds(provider, url):
+    service = MusicService()
+    entry = {
+        "id": "short-track",
+        "title": "Artist - Short Track",
+        "uploader": "Artist",
+        "duration": 30,
+        "webpage_url": url,
+    }
+
+    try:
+        with patch("services.music_service.yt_dlp.YoutubeDL") as mocked_ydl:
+            mocked_ydl.return_value.__enter__.return_value.extract_info.return_value = {
+                "entries": [entry],
+            }
+            results = getattr(service, provider)("Artist Short Track", 5)
+    finally:
+        service.shutdown()
+
+    assert len(results) == 1
+    assert results[0]["duration"] == 30
+    assert results[0]["url"] == url
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("Artist [Prod. by Producer]", "Artist"),
+        ("Track (prod. by Producer)", "Track"),
+        ("Track (Official Video)", "Track"),
+        ("Track (lyrics)", "Track"),
+        ("Track (lyric video)", "Track"),
+        ("Track (remastered)", "Track"),
+        ("  Track   Name  ", "Track Name"),
+    ],
+)
+def test_provider_query_cleaner_removes_genius_annotations(value, expected):
+    assert MusicService._clean_provider_query_part(value) == expected
+
+
+def test_search_candidates_uses_clean_metadata_for_matching_without_mutating_candidate():
+    service = MusicService()
+    candidate = {
+        "artist": "Artist [Prod. by Producer]",
+        "title": "Song Title (Official Video)",
+    }
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "YouTube",
+            "title": "Artist - Song Title",
+            "url": "https://youtube.com/clean-metadata-match",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates([candidate], max_results=5)
+    finally:
+        service.shutdown()
+
+    assert result
+    assert result[0]["url"] == "https://youtube.com/clean-metadata-match"
+    assert result[0]["matched_song"] == (
+        "Artist [Prod. by Producer] — Song Title (Official Video)"
+    )
+    assert candidate == {
+        "artist": "Artist [Prod. by Producer]",
+        "title": "Song Title (Official Video)",
+    }
+
+
+def test_search_candidates_clean_genius_annotations_from_provider_and_cache_queries():
+    from unittest.mock import Mock
+
+    class SearchCache:
+        def __init__(self):
+            self.queries = []
+
+        def get_search(self, provider, query, max_results):
+            self.queries.append((provider, query, max_results))
+            return None
+
+        def close(self):
+            pass
+
+    service = MusicService()
+    cache = SearchCache()
+    calls = []
+    service._music_cache = cache
+    service._search_youtube = lambda query, _limit: calls.append(("YouTube", query)) or []
+    service._search_soundcloud = lambda query, _limit: calls.append(("SoundCloud", query)) or []
+    service._vk_public_service.search_track = Mock(return_value=[])
+
+    try:
+        result = service.search_candidates(
+            [{
+                "artist": "Artist [Prod. by Producer]",
+                "title": "Track (Official Video)",
+            }],
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+
+    expected_query = "Artist Track"
+    assert result is None
+    assert sorted(calls) == [
+        ("SoundCloud", expected_query),
+        ("YouTube", expected_query),
+    ]
+    assert cache.queries == [
+        ("candidates", "Artist — Track", 3),
+    ]
 
 
 def test_http_403_download_error_is_logged_as_unavailable_source(tmp_path, caplog):
@@ -1229,7 +1371,18 @@ def test_vk_candidate_fallback_is_saved_in_search_cache():
     finally:
         service.shutdown()
 
-    assert result == vk_results
+    assert len(result) == 1
+    assert result[0]["title"] == "Song"
+    assert result[0]["artist"] == "Artist"
+    assert result[0]["url"] == "https://vk.com/wall-123_456"
+    assert result[0]["source"] == "VK"
+    assert result[0]["matched_song"] == "Artist — Song"
+    assert vk_results == [{
+        "title": "Song",
+        "artist": "Artist",
+        "url": "https://vk.com/wall-123_456",
+        "source": "VK",
+    }]
     assert cached_result == result
     vk_search.assert_called_once()
     service._search_youtube.assert_called_once()
@@ -1384,3 +1537,131 @@ def test_search_candidates_accepts_artist_named_in_full_video_title():
 
     assert result
     assert result[0]["url"] == "https://youtube.com/right-artist"
+
+
+
+def test_search_candidates_rejects_exact_title_when_provider_artist_conflicts():
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "Metallica",
+            "channel": "Metallica",
+            "title": "Halo",
+            "url": "https://youtube.com/wrong-artist-exact-title",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result is None
+
+
+
+@pytest.mark.parametrize("title", ["Halo", "Love Story"])
+def test_search_candidates_rejects_short_exact_title_without_artist_match(title):
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "YouTube",
+            "channel": "YouTube",
+            "title": title,
+            "url": "https://youtube.com/wrong-short-title",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": title}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result is None
+
+
+def test_search_candidates_allows_exact_title_with_three_significant_words():
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "YouTube",
+            "channel": "YouTube",
+            "title": "Never Gonna Leave",
+            "url": "https://youtube.com/three-word-title",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": "Never Gonna Leave"}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result
+    assert result[0]["url"] == "https://youtube.com/three-word-title"
+
+
+def test_search_candidates_keeps_matching_artist_when_channel_conflicts():
+    service = MusicService()
+    try:
+        service._search_youtube = lambda query, max_results: [{
+            "artist": "Beyonce",
+            "channel": "Metallica",
+            "title": "Halo",
+            "url": "https://youtube.com/matching-artist",
+            "source": "YouTube",
+        }]
+        service._search_soundcloud = lambda query, max_results: []
+
+        result = service.search_candidates(
+            [{"artist": "Beyonce", "title": "Halo"}],
+            max_results=5,
+        )
+    finally:
+        service.shutdown()
+
+    assert result
+    assert result[0]["url"] == "https://youtube.com/matching-artist"
+
+
+
+def test_vk_candidate_fallback_continues_when_first_lyric_candidate_has_no_results():
+    from unittest.mock import Mock
+
+    service = MusicService()
+    service._search_youtube = Mock(return_value=[])
+    service._search_soundcloud = Mock(return_value=[])
+    vk_result = {
+        "title": "Second Song",
+        "artist": "Second Artist",
+        "url": "https://vk.com/wall-123_456",
+        "source": "VK",
+    }
+    vk_search = Mock(side_effect=[[], [vk_result]])
+    service._vk_public_service.search_track = vk_search
+
+    try:
+        result = service.search_candidates(
+            [
+                {"artist": "First Artist", "title": "First Song"},
+                {"artist": "Second Artist", "title": "Second Song"},
+            ],
+            max_results=3,
+        )
+    finally:
+        service.shutdown()
+
+    assert result
+    assert result[0]["url"] == vk_result["url"]
+    assert result[0]["matched_song"] == "Second Artist — Second Song"
+    assert vk_search.call_count == 2
+    assert vk_search.call_args_list[0].args == ("First Artist", "First Song")
+    assert vk_search.call_args_list[1].args == ("Second Artist", "Second Song")

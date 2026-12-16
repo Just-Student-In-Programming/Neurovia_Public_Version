@@ -620,6 +620,16 @@ class SQLiteModerationStore:
                 "SELECT COUNT(*) FROM moderation_attempts WHERE user_id = ? AND attempted_at > ?",
                 (user_id, cutoff),
             ).fetchone()[0])
+            oldest_attempt = connection.execute(
+                "SELECT MIN(attempted_at) FROM moderation_attempts "
+                "WHERE user_id = ? AND attempted_at > ?",
+                (user_id, cutoff),
+            ).fetchone()[0]
+            retry_after = max(
+                0.0,
+                self.EPISODE_WINDOW_SECONDS
+                - (current - datetime.fromisoformat(oldest_attempt)).total_seconds(),
+            ) if oldest_attempt else 0.0
             mute_until = user["mute_until"]
             active_mute = None
             if mute_until and mute_until > stamp:
@@ -653,6 +663,7 @@ class SQLiteModerationStore:
                             int(active_mute["mute_seconds"])
                             if active_mute is not None else None
                         ),
+                        "retry_after": retry_after,
                     }
             # The tenth update starts a short mute. Any further update while
             # that mute is active escalates immediately to the five-minute tier.
@@ -703,11 +714,17 @@ class SQLiteModerationStore:
                     "last_name": user["last_name"], "category": "overall",
                     "limit": 9,
                     "escalated": bool(active_mute is not None and int(active_mute["mute_seconds"]) == self.SHORT_MUTE_SECONDS),
+                    "retry_after": retry_after,
                 }
             status = "warn_8" if count == 8 else (
                 "muted" if mute_until and mute_until > stamp else "allowed"
             )
-            return {"status": status, "count_60s": count, "mute_until": mute_until}
+            return {
+                "status": status,
+                "count_60s": count,
+                "mute_until": mute_until,
+                "retry_after": retry_after,
+            }
 
     def record_rejection(
         self,
@@ -880,6 +897,11 @@ class SQLiteModerationStore:
             stamps = [value for value in stamps if isinstance(value, str) and value >= cutoff_24h]
             recent_stamps = [value for value in stamps if value > cutoff_60s]
             count_60s = len(recent_stamps) + 1
+            oldest_stamp = min(recent_stamps) if recent_stamps else stamp
+            retry_after = max(
+                0.0,
+                60.0 - (current - datetime.fromisoformat(oldest_stamp)).total_seconds(),
+            )
             stamps.append(stamp)
             connection.execute(
                 """INSERT INTO moderation_activity(user_id, action, timestamps)
@@ -911,6 +933,7 @@ class SQLiteModerationStore:
                         "mute_until": user["mute_until"],
                         "mute_seconds": int(active_mute["mute_seconds"]) if active_mute else None,
                         "limit": limit, "action": action,
+                        "retry_after": retry_after,
                     }
                 mute_seconds = self.MUTE_SECONDS
                 until = (current + timedelta(seconds=mute_seconds)).isoformat(timespec="microseconds")
@@ -929,6 +952,7 @@ class SQLiteModerationStore:
                     "allowed": False, "status": "long_muted", "count_60s": count_60s,
                     "mute_until": until, "mute_seconds": mute_seconds,
                     "limit": limit, "action": action, "escalated": True,
+                    "retry_after": retry_after,
                 }
 
             if enforce_mute and count_60s > limit:
@@ -949,13 +973,10 @@ class SQLiteModerationStore:
                     "allowed": False, "status": "short_muted", "count_60s": count_60s,
                     "mute_until": until, "mute_seconds": mute_seconds,
                     "limit": limit, "action": action,
+                    "retry_after": retry_after,
                 }
 
             threshold = warning_at if warning_at is not None else (limit + 1) // 2
-            retry_after = (
-                max(0.0, 60.0 - (current - datetime.fromisoformat(recent_stamps[0])).total_seconds())
-                if count_60s > limit and recent_stamps else 0.0
-            )
             return {
                 "allowed": count_60s <= limit,
                 "status": "warning" if count_60s == threshold else "allowed",
@@ -1004,6 +1025,10 @@ class SQLiteModerationStore:
                 "warning": False,
                 "action": action,
                 "timestamp": timestamp,
+                "retry_after": max(
+                    0.0,
+                    60.0 - (self._now(now) - datetime.fromisoformat(timestamp)).total_seconds(),
+                ),
             }
 
         current = self._now(now)
@@ -1057,6 +1082,11 @@ class SQLiteModerationStore:
 
             recent_stamps = [value for value in target_stamps if value > cutoff_60s]
             count_60s = len(recent_stamps)
+            oldest_stamp = min(recent_stamps) if recent_stamps else timestamp
+            retry_after = max(
+                0.0,
+                60.0 - (current - datetime.fromisoformat(oldest_stamp)).total_seconds(),
+            )
             active_mute = None
             if enforce_mute and user["mute_until"] and user["mute_until"] > stamp:
                 active_mute = connection.execute(
@@ -1076,6 +1106,7 @@ class SQLiteModerationStore:
                         "mute_until": user["mute_until"],
                         "mute_seconds": int(active_mute["mute_seconds"]) if active_mute else None,
                         "limit": limit, "action": action, "timestamp": timestamp,
+                        "retry_after": retry_after,
                     }
                 mute_seconds = self.MUTE_SECONDS
                 until = (current + timedelta(seconds=mute_seconds)).isoformat(timespec="microseconds")
@@ -1095,6 +1126,7 @@ class SQLiteModerationStore:
                     "mute_until": until, "mute_seconds": mute_seconds,
                     "limit": limit, "action": action, "escalated": True,
                     "timestamp": timestamp,
+                    "retry_after": retry_after,
                 }
 
             if enforce_mute and count_60s > limit:
@@ -1115,13 +1147,10 @@ class SQLiteModerationStore:
                     "allowed": False, "status": "short_muted", "count_60s": count_60s,
                     "mute_until": until, "mute_seconds": mute_seconds,
                     "limit": limit, "action": action, "timestamp": timestamp,
+                    "retry_after": retry_after,
                 }
 
             threshold = warning_at if warning_at is not None else (limit + 1) // 2
-            retry_after = (
-                max(0.0, 60.0 - (current - datetime.fromisoformat(recent_stamps[0])).total_seconds())
-                if count_60s > limit and recent_stamps else 0.0
-            )
             return {
                 "allowed": count_60s <= limit,
                 "status": "warning" if count_60s == threshold else "allowed",
@@ -1279,42 +1308,105 @@ class SQLiteModerationStore:
     def list_monthly_users(
         self, limit: int = 10, offset: int = 0, days: int = 30,
         now: datetime | None = None,
+        *,
+        exclude_user_ids: set[int] | None = None,
+        only_user_ids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает активных за период пользователей с числом обращений."""
+        """List monthly users, or all requested IDs for the administrator tab."""
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be non-negative")
         if not isinstance(days, int) or isinstance(days, bool) or days < 1:
             raise ValueError("days must be positive")
+        if only_user_ids is not None and exclude_user_ids:
+            raise ValueError("only_user_ids and exclude_user_ids are mutually exclusive")
         cutoff = (self._now(now) - timedelta(days=days)).isoformat(timespec="microseconds")
+        selected = tuple(sorted(
+            user_id for user_id in (only_user_ids or set())
+            if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
+        ))
+        if only_user_ids is not None:
+            if not selected:
+                return []
+            values_sql = ",".join("(?)" for _ in selected)
+            with self._connection() as connection:
+                rows = connection.execute(
+                    f"""
+                    WITH requested(user_id) AS (VALUES {values_sql})
+                    SELECT requested.user_id,
+                           u.username, u.first_name, u.last_name,
+                           u.first_seen_at, u.last_activity_at AS last_seen_at,
+                           COALESCE(u.is_blocked, 0) AS is_blocked,
+                           u.mute_until, COUNT(e.id) AS total_messages
+                    FROM requested
+                    LEFT JOIN moderation_users u ON u.user_id = requested.user_id
+                    LEFT JOIN moderation_user_events e
+                      ON e.user_id = requested.user_id AND e.occurred_at >= ?
+                    GROUP BY requested.user_id
+                    ORDER BY last_seen_at DESC, requested.user_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (*selected, cutoff, limit, offset),
+                ).fetchall()
+                return [dict(row) for row in rows]
+
+        excluded = tuple(sorted(
+            user_id for user_id in (exclude_user_ids or set())
+            if isinstance(user_id, int) and not isinstance(user_id, bool)
+        ))
+        exclusion_sql = (
+            f" AND u.user_id NOT IN ({','.join('?' for _ in excluded)})"
+            if excluded else ""
+        )
         with self._connection() as connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT u.user_id, u.username, u.first_name, u.last_name,
                        u.first_seen_at, u.last_activity_at AS last_seen_at,
                        u.is_blocked, u.mute_until, COUNT(e.id) AS total_messages
                 FROM moderation_users u
                 LEFT JOIN moderation_user_events e
                     ON e.user_id = u.user_id AND e.occurred_at >= ?
-                WHERE u.last_activity_at >= ?
+                WHERE u.last_activity_at >= ?{exclusion_sql}
                 GROUP BY u.user_id
                 ORDER BY last_seen_at DESC, u.user_id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (cutoff, cutoff, limit, offset),
+                (cutoff, cutoff, *excluded, limit, offset),
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def count_monthly_users(self, days: int = 30, now: datetime | None = None) -> int:
-        """Считает пользователей с обращениями за заданное число дней."""
+    def count_monthly_users(
+        self, days: int = 30, now: datetime | None = None,
+        *,
+        exclude_user_ids: set[int] | None = None,
+        only_user_ids: set[int] | None = None,
+    ) -> int:
+        """Count monthly users, or all configured IDs for the administrator tab."""
         if not isinstance(days, int) or isinstance(days, bool) or days < 1:
             raise ValueError("days must be positive")
+        if only_user_ids is not None and exclude_user_ids:
+            raise ValueError("only_user_ids and exclude_user_ids are mutually exclusive")
+        if only_user_ids is not None:
+            return len({
+                user_id for user_id in only_user_ids
+                if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
+            })
         cutoff = (self._now(now) - timedelta(days=days)).isoformat(timespec="microseconds")
+        excluded = tuple(sorted(
+            user_id for user_id in (exclude_user_ids or set())
+            if isinstance(user_id, int) and not isinstance(user_id, bool)
+        ))
+        exclusion_sql = (
+            f" AND user_id NOT IN ({','.join('?' for _ in excluded)})"
+            if excluded else ""
+        )
         with self._connection() as connection:
             return int(connection.execute(
-                "SELECT COUNT(*) FROM moderation_users WHERE last_activity_at >= ?",
-                (cutoff,),
+                f"SELECT COUNT(*) FROM moderation_users "
+                f"WHERE last_activity_at >= ?{exclusion_sql}",
+                (cutoff, *excluded),
             ).fetchone()[0])
 
     def find_user_id_by_username(self, username: str) -> int | None:

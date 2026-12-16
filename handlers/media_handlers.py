@@ -6,6 +6,7 @@ import logging
 import tempfile
 from pathlib import Path
 
+from groq import PermissionDeniedError
 from PIL import Image
 
 import config
@@ -116,10 +117,12 @@ def _describe_image(groq_client, image_bytes: bytes, instruction: str, user_id: 
         reset_current_user(context_token)
 
 
-def _cancel_music_search_for_actor(cancel_music_search, message) -> None:
-    """Cancel only the session owned by a sender whose Telegram ID is known."""
-    if cancel_music_search is None:
-        return
+def _cancel_media_music_searches(
+    cancel_music_search,
+    cancel_popular_search,
+    message,
+) -> None:
+    """Cancel music modes only for the media sender with a known Telegram ID."""
     actor_id = get_message_actor_id(message)
     if (
         not isinstance(actor_id, int)
@@ -127,7 +130,10 @@ def _cancel_music_search_for_actor(cancel_music_search, message) -> None:
         or actor_id <= 0
     ):
         return
-    cancel_music_search(message.chat.id, actor_id=actor_id)
+    if cancel_music_search is not None:
+        cancel_music_search(message.chat.id, actor_id=actor_id)
+    if cancel_popular_search is not None:
+        cancel_popular_search(chat_id=message.chat.id, actor_id=actor_id)
 
 
 def register_media_handlers(
@@ -138,6 +144,7 @@ def register_media_handlers(
     on_music_search=None,
     cancel_music_search=None,
     request_guard=None,
+    cancel_popular_search=None,
 ) -> None:
     """Register Telegram handlers for incoming media messages."""
 
@@ -161,12 +168,12 @@ def register_media_handlers(
             incoming_logged = True
 
         try:
-            _cancel_music_search_for_actor(cancel_music_search, message)
+            _cancel_media_music_searches(cancel_music_search, cancel_popular_search, message)
 
             if message.voice.duration > config.MAX_VOICE_DURATION:
                 bot.reply_to(
                     message,
-                    f"⛔ Голосовое слишком длинное.\nЛимит: {config.MAX_VOICE_DURATION} сек.",
+                    f"Голосовое слишком длинное.\nЛимит: {config.MAX_VOICE_DURATION} сек.",
                 )
                 return
 
@@ -184,25 +191,53 @@ def register_media_handlers(
             audio_bytes = _download_file_bytes(bot, message.voice.file_id)
             voice_path.write_bytes(audio_bytes)
 
+            recognition_failed = False
             try:
                 recognizer = getattr(music_service, "recognize", None)
                 if recognizer is None:
                     recognizer = getattr(music_service, "recognize_music")
                 track = recognizer(str(voice_path))
             except Exception:
+                recognition_failed = True
                 logger.exception("Ошибка распознавания музыки через Shazam")
                 track = None
 
-            _record_media_feature(
-                "music_recognition",
-                is_error=not bool(track),
-                user_id=get_message_actor_id(message),
-            )
+            # Отсутствие совпадения — штатный результат для речи/шума.
+            # Ошибкой считаем только исключение самого провайдера.
+            if track or recognition_failed:
+                _record_media_feature(
+                    "music_recognition",
+                    is_error=recognition_failed,
+                    user_id=get_message_actor_id(message),
+                )
             if track:
+                artist = str(track.get("artist") or "").strip()
+                title = str(track.get("title") or "").strip()
+                actor_id = get_message_actor_id(message)
+                if (
+                    artist
+                    and title
+                    and isinstance(actor_id, int)
+                    and not isinstance(actor_id, bool)
+                    and actor_id > 0
+                ):
+                    try:
+                        ai_service.remember_song(
+                            chat_id,
+                            {"artist": artist, "title": title},
+                            actor_id=actor_id,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[MUSIC][SHAZAM][CONTEXT_SAVE_FAILED] chat=%s actor=%s",
+                            chat_id,
+                            actor_id,
+                            exc_info=True,
+                        )
                 bot.reply_to(
                     message,
-                    f"🎵 Нашёл: {track.get('artist', 'Неизвестный исполнитель')} — "
-                    f"{track.get('title', 'Неизвестная песня')}",
+                    f"Нашёл: {artist or 'Неизвестный исполнитель'} — "
+                    f"{title or 'Неизвестная песня'}",
                 )
                 return
 
@@ -282,6 +317,22 @@ def register_media_handlers(
                 bot, chat_id, exc, feature="voice",
                 actor_id=get_message_actor_id(message),
             )
+        except PermissionDeniedError:
+            logger.warning(
+                "[GROQ][VOICE][PROVIDER_FORBIDDEN] chat=%s",
+                chat_id,
+            )
+            actor_id = get_message_actor_id(message)
+            user_logger.error(
+                "ERROR | chat=%s | user_id=%s | reason=voice_provider_forbidden",
+                chat_id,
+                actor_id if isinstance(actor_id, int) and not isinstance(actor_id, bool) and actor_id > 0 else "unknown",
+            )
+            bot.reply_to(
+                message,
+                "Голосовой сервис ИИ временно недоступен со стороны провайдера. "
+                "Попробуй написать текстом.",
+            )
         except Exception:
             logger.exception("Ошибка обработки голосового сообщения в чате %s", chat_id)
             actor_id = get_message_actor_id(message)
@@ -303,7 +354,7 @@ def register_media_handlers(
 
     def _handle_sticker(message, music_search_handler=None, guard_decision=None):
         chat_id = message.chat.id
-        _cancel_music_search_for_actor(cancel_music_search, message)
+        _cancel_media_music_searches(cancel_music_search, cancel_popular_search, message)
 
         user_logger.info(log_incoming(message, "стикер"))
         try:
@@ -356,7 +407,7 @@ def register_media_handlers(
 
     def _handle_photo(message, music_search_handler=None, typing_status=None, guard_decision=None):
         chat_id = message.chat.id
-        _cancel_music_search_for_actor(cancel_music_search, message)
+        _cancel_media_music_searches(cancel_music_search, cancel_popular_search, message)
 
 
         try:
@@ -403,12 +454,12 @@ def register_media_handlers(
 
     @bot.message_handler(content_types=["video"])
     def handle_video(message):
-        _cancel_music_search_for_actor(cancel_music_search, message)
+        _cancel_media_music_searches(cancel_music_search, cancel_popular_search, message)
 
         user_logger.info(log_incoming(message, "видео"))
         bot.reply_to(
             message,
-            "Ого, видео! 🎬 Я пока не умею смотреть видео напрямую, "
+            "Ого, видео!  Я пока не умею смотреть видео напрямую, "
             "но можешь прислать скриншот — я его разберу.",
         )
 

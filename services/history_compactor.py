@@ -18,7 +18,7 @@ class HistoryCompactor:
 
     MIN_ARCHIVE_MESSAGES = 12
     MAX_BATCH_MESSAGES = 40
-    MAX_TRANSCRIPT_CHARS = 28000
+    MAX_TRANSCRIPT_CHARS = 8000
     MAX_CONTEXT_MEMORIES = 12
     MAX_MEMORY_CONTENT_CHARS = 400
 
@@ -233,7 +233,7 @@ class HistoryCompactor:
             )
             response = chat_completion(
                 self.client,
-                model=config.GROQ_CHAT_MODEL,
+                model=config.GROQ_CLASSIFIER_MODEL,
                 temperature=0.2,
                 messages=[
                     {
@@ -245,7 +245,7 @@ class HistoryCompactor:
                     },
                     {"role": "user", "content": prompt},
                 ],
-                max_completion_tokens=1400,
+                max_completion_tokens=600,
                 reasoning_effort="low",
                 usage_type="history_compaction",
             )

@@ -50,6 +50,32 @@ mode_logger = logging.getLogger("music.mode")
 user_logger = logging.getLogger("neurovia.user")
 
 
+def _query_matches_candidate_identity(query: str, candidate: dict) -> bool:
+    """Allow raw-query fallback only when it names the resolved song."""
+    ignored = {
+        "найди", "найти", "песня", "песню", "песни", "трек", "треки",
+        "музыка", "музыку", "скачай", "скинь", "кинь", "мне",
+        "это", "там", "еще", "ещё", "поет", "поёт", "исполнитель",
+    }
+
+    def tokens(value: object) -> set[str]:
+        normalized = str(value or "").casefold().replace("ё", "е")
+        normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+        return {
+            token for token in normalized.split()
+            if len(token) > 1 and token not in ignored
+        }
+
+    query_tokens = tokens(query)
+    identity_tokens = tokens(
+        f"{candidate.get('artist') or ''} {candidate.get('title') or ''}"
+    )
+    if len(query_tokens) < 2 or not identity_tokens:
+        return False
+    overlap = len(query_tokens & identity_tokens) / len(query_tokens)
+    return overlap >= 0.8
+
+
 def _normalise_track_identity(artist: object, title: object) -> tuple[str, str]:
     """Build a provider-independent identity for a rejected song."""
 
@@ -128,6 +154,23 @@ class MusicSearchSession:
     awaiting_clue_expires_at: float | None = None
     guard_reserved: bool = False
     upload_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+
+def _build_music_reject_markup(session: MusicSearchSession):
+    """Build the refinement button only for sessions with an attributable owner."""
+    owner_id = session.owner_id
+    if (
+        not isinstance(owner_id, int)
+        or isinstance(owner_id, bool)
+        or owner_id <= 0
+    ):
+        return None
+    return types.InlineKeyboardMarkup().add(
+        types.InlineKeyboardButton(
+            "Не та песня?",
+            callback_data=f"music_reject_{session.session_id}_{owner_id}",
+        )
+    )
 
 
 SESSION_TTL_SECONDS = 30 * 60
@@ -347,7 +390,7 @@ def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> lis
 
 def format_lyrics_page(pages: list[str], page_index: int) -> str:
     """Render a page with its position in the supplied text."""
-    return f"📖 Текст · Страница {page_index + 1}/{len(pages)}\n\n{pages[page_index]}"
+    return f"Текст · Страница {page_index + 1}/{len(pages)}\n\n{pages[page_index]}"
 
 
 
@@ -366,6 +409,15 @@ def register_music_handlers(
     Callable[..., None],
 ]:
     """Register music commands, callbacks, and per-user search sessions."""
+    def clean_provider_query_part(value: object) -> str:
+        """Use the music service's canonical Genius-metadata cleaner."""
+        cleaner = getattr(music_service, "_clean_provider_query_part", None)
+        if callable(cleaner):
+            cleaned = cleaner(str(value or ""))
+            if isinstance(cleaned, str):
+                return cleaned
+        return str(value or "").strip()
+
     sessions: dict[tuple[int, int], MusicSearchSession] = {}
     sessions_lock = threading.RLock()
     session_ids = itertools.count(1)
@@ -560,7 +612,7 @@ def register_music_handlers(
             )
             bot.send_message(
                 chat_id,
-                f"⏳ Запрос добавлен в очередь. Ожидающих задач: {queue_position}.",
+                f"Запрос добавлен в очередь. Ожидающих задач: {queue_position}.",
             )
         return True
 
@@ -1076,9 +1128,9 @@ def register_music_handlers(
     def music_menu_markup():
         keyboard = types.InlineKeyboardMarkup(row_width=1)
         keyboard.add(
-            types.InlineKeyboardButton("🎧 Найти и скачать песню", callback_data="music_search"),
-            types.InlineKeyboardButton("📖 Получить весь текст песни", callback_data="music_lyrics"),
-            types.InlineKeyboardButton("🎵 Продолжить песню", callback_data="music_continue"),
+            types.InlineKeyboardButton("Найти и скачать песню", callback_data="music_search"),
+            types.InlineKeyboardButton("Получить весь текст песни", callback_data="music_lyrics"),
+            types.InlineKeyboardButton("Продолжить песню", callback_data="music_continue"),
         )
         return keyboard
 
@@ -1099,7 +1151,7 @@ def register_music_handlers(
             keyboard.row(*buttons)
         if _get_lyrics_mode(cache_key) == "continue":
             keyboard.add(types.InlineKeyboardButton(
-                "🎵 Продолжить песню",
+                "Продолжить песню",
                 callback_data=f"music_lyrics_continue_{track_id}_{page_index}_{scope_key[1]}",
             ))
         with sessions_lock:
@@ -1111,7 +1163,7 @@ def register_music_handlers(
                     f"music_reject_{active_session.session_id}_{scope_key[1]}"
                 ),
             ))
-        keyboard.add(types.InlineKeyboardButton("⬅️ В музыкальное меню", callback_data=f"music_menu_{scope_key[1]}"))
+        keyboard.add(types.InlineKeyboardButton("В музыкальное меню", callback_data=f"music_menu_{scope_key[1]}"))
         return keyboard
 
     def record_product_metric(
@@ -1187,7 +1239,7 @@ def register_music_handlers(
         text = format_lyrics_page(pages, page_index)
         title = _get_lyrics_title(scope_key, track_id)
         if title:
-            text = f"🎵 {title}\n\n{text}"
+            text = f"{title}\n\n{text}"
         markup = lyrics_page_markup(scope_key, track_id, page_index)
         if message_id is None:
             show_music_screen(
@@ -1270,7 +1322,7 @@ def register_music_handlers(
             if len(label) > 28:
                 label = label[:25] + "..."
             confidence_marker = {
-                "high": "✓",
+                "high": "",
                 "medium": "~",
                 "low": "?",
             }.get(track.get("match_confidence"), "?")
@@ -1295,7 +1347,7 @@ def register_music_handlers(
                 parts.append(source[:8])
             if version_label:
                 parts.append(version_label)
-            button_text = f"{confidence_marker} 🎵 {label} · {' · '.join(parts)}"
+            button_text = f"{confidence_marker}  {label} · {' · '.join(parts)}"
             if len(button_text) > 64:
                 button_text = button_text[:61] + "..."
             keyboard.add(
@@ -1308,7 +1360,7 @@ def register_music_handlers(
         if is_current(chat_id, session):
             sent_message = bot.send_message(
                 chat_id,
-                "🎧 Выбери подходящую песню\n"
+                "Выбери подходящую песню\n"
                 "Нашли несколько вариантов. Пометки помогут выбрать нужную версию.",
                 reply_markup=keyboard,
             )
@@ -1384,7 +1436,8 @@ def register_music_handlers(
                         results = []
                         for song in song_candidates[:5]:
                             query_for_song = (
-                                f"{song['artist']} {song['title']}"
+                                f"{clean_provider_query_part(song['artist'])} "
+                                f"{clean_provider_query_part(song['title'])}"
                             ).strip()
                             found = call_provider_search(
                                 music_service.search,
@@ -1411,11 +1464,20 @@ def register_music_handlers(
                                 max_results=5,
                             )
 
-                    # A verified lyric candidate may still be absent from the
-                    # audio catalog. Retry once using the user's original clue.
+                    # Raw lyric fragments are not audio-search queries: a
+                    # provider may return an unrelated popular track for them.
+                    # Retry only when the original input itself identifies one
+                    # of the verified artist/title candidates.
+                    fallback_candidate = next(
+                        (
+                            song for song in song_candidates[:5]
+                            if _query_matches_candidate_identity(query, song)
+                        ),
+                        None,
+                    )
                     if (
                         not results
-                        and query
+                        and fallback_candidate is not None
                         and not session.cancel_event.is_set()
                         and is_current(chat_id, session)
                     ):
@@ -1461,7 +1523,7 @@ def register_music_handlers(
                         len(query),
                     )
                     no_results_text = (
-                        "😕 Не удалось найти трек. Попробуй изменить запрос или прислать другую строчку из песни."
+                        "Не удалось найти трек. Попробуй изменить запрос или прислать другую строчку из песни."
                     )
                     sent_message = bot.send_message(chat_id, no_results_text)
                     elapsed_ms = (time.perf_counter() - session.started_at) * 1000
@@ -1512,7 +1574,7 @@ def register_music_handlers(
                     )
                     sent_message = bot.send_message(
                         chat_id,
-                        "⚠️ Не получилось найти музыку. Попробуй ещё раз немного позже.",
+                        "Не получилось найти музыку. Попробуй ещё раз немного позже.",
                     )
                     clear_search_status(chat_id, session)
                     logger.info(
@@ -1548,7 +1610,7 @@ def register_music_handlers(
             )
             bot.send_message(
                 chat_id,
-                "😕 Не удалось найти текст песни. Попробуй другую песню или пришли фрагмент текста.",
+                "Не удалось найти текст песни. Попробуй другую песню или пришли фрагмент текста.",
             )
             return False
 
@@ -1561,7 +1623,7 @@ def register_music_handlers(
             )
             bot.send_message(
                 chat_id,
-                "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.",
+                "Не получилось получить текст песни. Попробуй ещё раз немного позже.",
             )
             return False
 
@@ -1597,6 +1659,26 @@ def register_music_handlers(
         show_lyrics_page(
             chat_id, scope_key, track_id, first_page, message_id=message_id
         )
+        song_artist = str(record.get("artistName") or "").strip()
+        song_title = str(record.get("trackName") or "").strip()
+        if song_artist and song_title:
+            try:
+                ai_service.remember_song(
+                    chat_id,
+                    {
+                        "artist": song_artist,
+                        "title": song_title,
+                        "url": str(record.get("url") or ""),
+                    },
+                    actor_id=actor_id,
+                )
+            except Exception:
+                logger.warning(
+                    "[MUSIC][LYRICS][CONTEXT_SAVE_FAILED] chat=%s actor=%s",
+                    chat_id,
+                    actor_id,
+                    exc_info=True,
+                )
         # Mark the result complete before metrics perform synchronous SQLite I/O.
         # The user may send a correction immediately after the lyrics message appears.
         session.phase = "completed"
@@ -1745,7 +1827,7 @@ def register_music_handlers(
                     if is_current(chat_id, session):
                         bot.send_message(
                             chat_id,
-                            "🔎 Нашли возможное совпадение. Подбираем аудиоверсии — выберешь подходящую.",
+                            "Нашли возможное совпадение. Подбираем аудиоверсии — выберешь подходящую.",
                         )
                         search_audio(
                             chat_id,
@@ -1771,7 +1853,7 @@ def register_music_handlers(
                 )
                 bot.send_message(
                     chat_id,
-                    "🔎 Продолжаем поиск по твоей строчке. Проверяем другие варианты…",
+                    "Продолжаем поиск по твоей строчке. Проверяем другие варианты…",
                 )
                 search_audio(chat_id, session, fallback_query)
                 return
@@ -1918,7 +2000,9 @@ def register_music_handlers(
         if direct_track:
             artist = str(direct_track.get("artist") or "").strip()
             title = str(direct_track.get("title") or "").strip()
-            if not artist or not title:
+            provider_artist = clean_provider_query_part(artist)
+            provider_title = clean_provider_query_part(title)
+            if not artist or not title or not provider_artist or not provider_title:
                 logger.warning(
                     "[MUSIC][ARTIST_POPULAR][INVALID_TRACK] chat=%s search=%s",
                     chat_id,
@@ -1932,7 +2016,7 @@ def register_music_handlers(
                 return
 
             exact_track = {"artist": artist, "title": title}
-            direct_query = f"{artist} {title}"
+            direct_query = f"{provider_artist} {provider_title}"
             logger.info(
                 "[MUSIC][ARTIST_POPULAR][DIRECT_AUDIO_SEARCH] artist_len=%s title_len=%s chat=%s search=%s",
                 len(artist),
@@ -1944,7 +2028,7 @@ def register_music_handlers(
             try:
                 status_message = bot.send_message(
                     chat_id,
-                    f"🎧 <b>Ищу аудио:</b> <code>{track_label}</code>\n\n"
+                    f"<b>Ищу аудио:</b> <code>{track_label}</code>\n\n"
                     "<i>Обычно это занимает 10–15 секунд. Иногда поиск может занять чуть дольше. "
                     "Скину варианты, как только найду.</i>",
                     parse_mode="HTML",
@@ -1972,7 +2056,7 @@ def register_music_handlers(
             try:
                 bot.send_message(
                     chat_id,
-                    f"🔎 Ищу исполнителя\n🎤 {artist_query}\n"
+                    f"Ищу исполнителя\n {artist_query}\n"
                     "Покажу найденные аудиоверсии ниже.",
                 )
             except Exception:
@@ -1984,7 +2068,7 @@ def register_music_handlers(
         try:
             bot.send_message(
                 chat_id,
-                f"🔎 Ищу по фрагменту\n💬 «{query}»\n"
+                f"Ищу по фрагменту\n «{query}»\n"
                 "Проверю текст и подберу аудиоверсии.",
             )
         except Exception:
@@ -2156,7 +2240,7 @@ def register_music_handlers(
                 )
                 bot.send_message(
                     chat_id,
-                    "😕 Не удалось найти текст песни. Попробуй ещё раз: напиши название песни и исполнителя или отправь несколько слов из её текста.",
+                    "Не удалось найти текст песни. Попробуй ещё раз: напиши название песни и исполнителя или отправь несколько слов из её текста.",
                 )
             except Exception as exc:
                 log_lyrics_event(
@@ -2173,7 +2257,7 @@ def register_music_handlers(
                 if is_current(chat_id, session):
                     bot.send_message(
                         chat_id,
-                        "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.",
+                        "Не получилось получить текст песни. Попробуй ещё раз немного позже.",
                     )
             finally:
                 clear_search_status(chat_id, session)
@@ -2260,6 +2344,14 @@ def register_music_handlers(
         if session is None:
             return False
 
+        if (
+            session.phase == "audio_candidates"
+            and len(user_text.split()) >= 4
+            and not is_music_refinement(user_text)
+            and not is_artist_hint(user_text)
+        ):
+            return False
+
         feedback_requested = (
             _is_explicit_music_rejection(user_text)
             if session.phase in {"completed", "awaiting_clue"}
@@ -2316,7 +2408,7 @@ def register_music_handlers(
             try:
                 bot.send_message(
                     chat_id,
-                    f"🔎 Ищу песни исполнителя: {artist_query}",
+                    f"Ищу песни исполнителя: {artist_query}",
                 )
             except Exception:
                 release_session_guard(artist_session)
@@ -2512,52 +2604,136 @@ def register_music_handlers(
             session_id,
             actor_id=actor_id,
         )
-        if (
-            session is None
-            or session.phase != "song_candidates"
-            or not 0 <= index < len(session.candidates)
-        ):
+        if session is None:
+            bot.send_message(chat_id, "Этот поиск уже отменён. Запусти новый.")
+            return
+
+        session_key_value = session_storage_key(chat_id, session)
+        with sessions_lock:
+            valid_owner = (
+                not isinstance(session.owner_id, int)
+                or isinstance(session.owner_id, bool)
+                or session.owner_id <= 0
+                or session.owner_id == actor_id
+            )
+            if (
+                sessions.get(session_key_value) is not session
+                or session.cancel_event.is_set()
+                or not valid_owner
+            ):
+                invalid_session = True
+                already_selected = False
+            elif session.phase in {
+                "song_candidate_selecting",
+                "audio_search",
+                "audio_candidates",
+                "download_queued",
+                "downloading",
+            }:
+                invalid_session = False
+                already_selected = True
+            elif (
+                session.phase != "song_candidates"
+                or not 0 <= index < len(session.candidates)
+            ):
+                invalid_session = True
+                already_selected = False
+            else:
+                invalid_session = False
+                already_selected = False
+                song = dict(session.candidates[index])
+                # Reserve the choice before leaving the lock. A second
+                # Telegram worker must not be able to select it concurrently.
+                session.phase = "song_candidate_selecting"
+
+        if already_selected:
+            return
+        if invalid_session:
             bot.send_message(chat_id, "Этот поиск уже отменён. Запусти новый.")
             return
 
         record_user_callback(call)
-        guard_id, allowed = acquire_music_request(chat_id, getattr(call.from_user, "id", None), len(call.data or ""))
-        if not allowed:
-            return
-        session.guard_user_id = guard_id
 
-        song = session.candidates[index]
-        session.candidates = [song]
+        def restore_candidate_selection() -> None:
+            with sessions_lock:
+                if (
+                    sessions.get(session_key_value) is session
+                    and session.phase == "song_candidate_selecting"
+                ):
+                    session.phase = "song_candidates"
+
+        try:
+            guard_id, allowed = acquire_music_request(
+                chat_id,
+                actor_id,
+                len(call.data or ""),
+            )
+        except Exception:
+            restore_candidate_selection()
+            raise
+        if not allowed:
+            restore_candidate_selection()
+            return
+
+        with sessions_lock:
+            selection_is_current = (
+                sessions.get(session_key_value) is session
+                and not session.cancel_event.is_set()
+                and session.phase == "song_candidate_selecting"
+            )
+            if selection_is_current:
+                session.guard_user_id = guard_id
+                session.candidates = [song]
+
+        if not selection_is_current:
+            return
+
         logger.info(
             "Выбран вариант песни из списка совпадений. Чат: %s, поиск: %s, вариант: %s.",
             chat_id,
             session.session_id,
             index + 1,
         )
-        query = f"{song['artist']} {song['title']}".strip()
+        query = (
+            f"{clean_provider_query_part(song['artist'])} "
+            f"{clean_provider_query_part(song['title'])}"
+        ).strip()
 
         try:
-            if query:
-                ai_service.remember_song(
-                    chat_id,
-                    {
-                        "artist": song["artist"],
-                        "title": song["title"],
-                        "url": song.get("url", ""),
-                    },
-                    actor_id=getattr(call.from_user, "id", None),
-                )
+            if not query:
+                restore_candidate_selection()
+                release_unowned_session_guard(session)
+                return
 
-            if not query or not is_current(chat_id, session):
+            ai_service.remember_song(
+                chat_id,
+                {
+                    "artist": song["artist"],
+                    "title": song["title"],
+                    "url": song.get("url", ""),
+                },
+                actor_id=actor_id,
+            )
+
+            if not is_current(chat_id, session):
                 release_unowned_session_guard(session)
                 return
 
             bot.send_message(
                 chat_id,
-                f"🎯 Ищу аудио: {song['artist']} — {song['title']}",
+                f"Ищу аудио: {song['artist']} — {song['title']}",
             )
-            search_audio(chat_id, session, query)
+            search_audio(
+                chat_id,
+                session,
+                query,
+                song_candidates=[{
+                    "artist": song["artist"],
+                    "title": song["title"],
+                }],
+            )
         except Exception:
+            restore_candidate_selection()
             release_unowned_session_guard(session)
             raise
 
@@ -2786,7 +2962,7 @@ def register_music_handlers(
                             )
                             bot.send_message(
                                 chat_id,
-                                "😕 Не удалось скачать именно этот источник "
+                                "Не удалось скачать именно этот источник "
                                 "(возможно, DRM или ограничение площадки). "
                                 "Я не буду подменять песню случайной — выбери другой вариант:",
                             )
@@ -2807,7 +2983,7 @@ def register_music_handlers(
                             )
                             bot.send_message(
                                 chat_id,
-                                "😕 Источник выбранной песни недоступен, "
+                                "Источник выбранной песни недоступен, "
                                 "а других вариантов не осталось. Пришли другую строчку "
                                 "или уточни исполнителя — попробую найти другой источник.",
                             )
@@ -2912,6 +3088,33 @@ def register_music_handlers(
                 finally:
                     music_upload_semaphore.release()
 
+                song_artist = str(track.get("artist") or "").strip()
+                song_title = str(track.get("title") or "").strip()
+                if (
+                    song_artist
+                    and song_title
+                    and isinstance(session.owner_id, int)
+                    and not isinstance(session.owner_id, bool)
+                    and session.owner_id > 0
+                ):
+                    try:
+                        ai_service.remember_song(
+                            chat_id,
+                            {
+                                "artist": song_artist,
+                                "title": song_title,
+                                "url": str(track.get("url") or ""),
+                            },
+                            actor_id=session.owner_id,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[MUSIC][DOWNLOAD][CONTEXT_SAVE_FAILED] chat=%s actor=%s search=%s",
+                            chat_id,
+                            session.owner_id,
+                            session.session_id,
+                            exc_info=True,
+                        )
                 logger.info(
                     "[MUSIC][UPLOAD][SUCCESS] trace_id=%s chat=%s user=%s search=%s attempt=%s failed_attempts=%s title=%r artist=%r source=%s message_id=%s",
                     session.trace_id,
@@ -2934,15 +3137,8 @@ def register_music_handlers(
                     message_id=getattr(sent_audio, "message_id", None),
                     attempt_id=attempt_id,
                 )
-                if is_current(chat_id, session):
-                    reject_markup = types.InlineKeyboardMarkup().add(
-                        types.InlineKeyboardButton(
-                            "Не та песня?",
-                            callback_data=(
-                                f"music_reject_{session.session_id}_{session.owner_id}"
-                            ),
-                        )
-                    )
+                reject_markup = _build_music_reject_markup(session)
+                if is_current(chat_id, session) and reject_markup is not None:
                     try:
                         bot.send_message(
                             chat_id,
@@ -3120,7 +3316,7 @@ def register_music_handlers(
         record_user_callback(call)
         try:
             bot.edit_message_text(
-                "⏳ Готовим выбранный трек...",
+                "Готовим выбранный трек...",
                 chat_id,
                 call.message.message_id,
                 reply_markup=None,
@@ -3131,7 +3327,7 @@ def register_music_handlers(
         start_download(chat_id, session, index, call.message.message_id, actor_id)
 
     @bot.message_handler(commands=["music"])
-    @bot.message_handler(func=lambda message: message.text in {MUSIC_BUTTON, "Музыка 🎵"})
+    @bot.message_handler(func=lambda message: message.text in {MUSIC_BUTTON, "Музыка "})
     def show_music_menu(message):
         chat_id = message.chat.id
         actor_id = get_message_actor_id(message)
@@ -3161,7 +3357,7 @@ def register_music_handlers(
             return
         show_music_screen(
             chat_id,
-            "🎶 Что будем слушать?\nВыбери, что хочешь сделать.",
+            "Что будем слушать?\nВыбери, что хочешь сделать.",
             music_menu_markup(),
             "menu",
             actor_id=actor_id,
@@ -3229,7 +3425,7 @@ def register_music_handlers(
                     track_id=track_id, page=current_page + 1,
                     total_pages=len(pages), reason="end_of_available_lyrics",
                 )
-                bot.send_message(chat_id, "🎵 Это конец песни. Дальше текста нет.")
+                bot.send_message(chat_id, "Это конец песни. Дальше текста нет.")
                 return
             try:
                 show_lyrics_page(chat_id, scope_key, track_id, next_page)
@@ -3278,9 +3474,9 @@ def register_music_handlers(
             "started", session=session,
         )
         status_text = (
-            "🔎 Ищем текст песни\nПодбираем текст по твоему запросу и проверяем найденные варианты."
+            "Ищем текст песни\nПодбираем текст по твоему запросу и проверяем найденные варианты."
             if mode == "lyrics"
-            else "🔎 Ищем продолжение песни\nПроверяем твою строчку и ищем подходящий текст песни."
+            else "Ищем продолжение песни\nПроверяем твою строчку и ищем подходящий текст песни."
         )
         status = bot.send_message(chat_id, status_text)
         session.status_message_id = getattr(status, "message_id", None)
@@ -3308,7 +3504,7 @@ def register_music_handlers(
                         error_type=type(exc).__name__,
                     )
                     if is_current(chat_id, session):
-                        bot.send_message(chat_id, "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.")
+                        bot.send_message(chat_id, "Не получилось получить текст песни. Попробуй ещё раз немного позже.")
                     return
                 if not is_current(chat_id, session):
                     log_lyrics_event(
@@ -3413,10 +3609,10 @@ def register_music_handlers(
                         "not_found", session=session, reason="no_confident_lyrics_match",
                     )
                     not_found_text = (
-                        "😕 Не удалось найти текст песни. Попробуй ещё раз: напиши название песни "
+                        "Не удалось найти текст песни. Попробуй ещё раз: напиши название песни "
                         "и исполнителя или отправь несколько слов из её текста."
                         if mode == "lyrics"
-                        else "😕 Не получилось узнать песню. Попробуй отправить другую строчку "
+                        else "Не получилось узнать песню. Попробуй отправить другую строчку "
                         "или добавить ещё несколько слов из песни."
                     )
                     bot.send_message(chat_id, not_found_text)
@@ -3486,7 +3682,7 @@ def register_music_handlers(
                     else:
                         bot.send_message(
                             chat_id,
-                            "😕 Не удалось найти другой текст. Пришли ещё одну строчку или уточни исполнителя.",
+                            "Не удалось найти другой текст. Пришли ещё одну строчку или уточни исполнителя.",
                         )
                     return
 
@@ -3508,7 +3704,7 @@ def register_music_handlers(
                         session.trace_id, chat_id, session.session_id, exc_info=True,
                     )
                     try:
-                        bot.send_message(chat_id, "⚠️ Не получилось отправить текст. Попробуй ещё раз немного позже.")
+                        bot.send_message(chat_id, "Не получилось отправить текст. Попробуй ещё раз немного позже.")
                     except Exception:
                         logger.warning(
                             "[MUSIC][LYRICS][ERROR_NOTICE_FAILED] trace_id=%s chat=%s",
@@ -3528,7 +3724,7 @@ def register_music_handlers(
                 )
                 if is_current(chat_id, session):
                     try:
-                        bot.send_message(chat_id, "⚠️ Не получилось получить текст песни. Попробуй ещё раз немного позже.")
+                        bot.send_message(chat_id, "Не получилось получить текст песни. Попробуй ещё раз немного позже.")
                     except Exception:
                         logger.warning("[MUSIC][LYRICS][ERROR_NOTICE_FAILED] trace_id=%s chat=%s",
                                        session.trace_id, chat_id, exc_info=True)
@@ -3743,7 +3939,7 @@ def register_music_handlers(
                 )
                 bot.send_message(
                     chat_id,
-                    "⚠️ Не получилось отправить текст. Попробуй ещё раз немного позже.",
+                    "Не получилось отправить текст. Попробуй ещё раз немного позже.",
                 )
             return
 
@@ -3866,7 +4062,7 @@ def register_music_handlers(
             music_pending.pop(scope_key, None)
             show_music_screen(
                 chat_id,
-                "🎶 Что будем слушать?\nВыбери, что хочешь сделать.",
+                "Что будем слушать?\nВыбери, что хочешь сделать.",
                 music_menu_markup(),
                 "menu",
                 actor_id=actor_id,
@@ -3905,7 +4101,7 @@ def register_music_handlers(
         mode_logger.info("mode.activated | mode=%s", action)
 
         keyboard = types.InlineKeyboardMarkup().add(
-            types.InlineKeyboardButton("⬅️ Назад", callback_data="music_menu")
+            types.InlineKeyboardButton("Назад", callback_data="music_menu")
         )
         show_music_screen(
             chat_id, MUSIC_PROMPTS[action], keyboard, action, actor_id=actor_id,
@@ -3926,11 +4122,11 @@ def register_music_handlers(
         delete_music_screen(chat_id, actor_id=actor_id)
         ai_service.clear_session(chat_id, actor_id)
         response_text = (
-            "🛑 Поиск отменён. Но отправка аудио уже началась или была подтверждена Telegram — "
+            "Поиск отменён. Но отправка аудио уже началась или была подтверждена Telegram — "
             "трек ещё может прийти. Проверь чат, чтобы не запустить дубликат.\n"
             "Главное меню снова перед тобой."
             if upload_may_complete
-            else "🛑 Твоя музыкальная операция отменена.\n"
+            else "Твоя музыкальная операция отменена.\n"
             "Главное меню снова перед тобой."
         )
         bot.reply_to(

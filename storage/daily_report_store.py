@@ -74,10 +74,26 @@ class SQLiteDailyReportStore:
                     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
                     next_retry_at TEXT,
                     sent_at TEXT,
-                    last_error TEXT
+                    last_error TEXT,
+                    summary_sent INTEGER NOT NULL DEFAULT 0
+                        CHECK (summary_sent IN (0, 1))
                 )
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(runtime_daily_reports)"
+                ).fetchall()
+            }
+            if "summary_sent" not in columns:
+                connection.execute(
+                    """
+                    ALTER TABLE runtime_daily_reports
+                    ADD COLUMN summary_sent INTEGER NOT NULL DEFAULT 0
+                    CHECK (summary_sent IN (0, 1))
+                    """
+                )
             connection.execute(
                 """
                 UPDATE runtime_daily_reports
@@ -145,9 +161,20 @@ class SQLiteDailyReportStore:
                 "SELECT * FROM runtime_daily_stats WHERE day = ?",
                 (report_day,),
             ).fetchone()
+            excluded_admins = tuple(sorted(self.admin_user_ids))
+            admin_filter = (
+                f" AND user_id NOT IN ({','.join('?' for _ in excluded_admins)})"
+                if excluded_admins else ""
+            )
             unique_users = connection.execute(
-                "SELECT COUNT(*) FROM runtime_user_daily_stats WHERE day = ?",
-                (report_day,),
+                """
+                SELECT COUNT(DISTINCT user_id)
+                FROM runtime_user_daily_stats
+                WHERE day = ?
+                  AND user_id NOT GLOB '*[^0-9]*'
+                  AND CAST(user_id AS INTEGER) > 0
+                """ + admin_filter,
+                (report_day, *excluded_admins),
             ).fetchone()[0]
             usage = {
                 row["usage_type"]: {
@@ -159,7 +186,7 @@ class SQLiteDailyReportStore:
                     """
                     SELECT usage_type, tokens, prompt_tokens, completion_tokens
                     FROM runtime_usage_type_daily_stats
-                    WHERE day = ? ORDER BY usage_type
+                    WHERE day = ? AND tokens > 0 ORDER BY usage_type
                     """,
                     (report_day,),
                 ).fetchall()
@@ -169,15 +196,43 @@ class SQLiteDailyReportStore:
                 for row in connection.execute(
                     """
                     SELECT model, tokens FROM runtime_model_daily_stats
-                    WHERE day = ? ORDER BY model
+                    WHERE day = ? AND tokens > 0 ORDER BY model
+                    """,
+                    (report_day,),
+                ).fetchall()
+            }
+            admin_usage = {
+                row["usage_type"]: {
+                    "tokens": int(row["admin_tokens"]),
+                    "prompt_tokens": int(row["admin_prompt_tokens"]),
+                    "completion_tokens": int(row["admin_completion_tokens"]),
+                }
+                for row in connection.execute(
+                    """
+                    SELECT usage_type, admin_tokens, admin_prompt_tokens,
+                           admin_completion_tokens
+                    FROM runtime_usage_type_daily_stats
+                    WHERE day = ? AND admin_tokens > 0 ORDER BY usage_type
+                    """,
+                    (report_day,),
+                ).fetchall()
+            }
+            admin_models = {
+                row["model"]: int(row["admin_tokens"])
+                for row in connection.execute(
+                    """
+                    SELECT model, admin_tokens FROM runtime_model_daily_stats
+                    WHERE day = ? AND admin_tokens > 0 ORDER BY model
                     """,
                     (report_day,),
                 ).fetchall()
             }
             features = {}
+            admin_features = {}
             for row in connection.execute(
                 """
-                SELECT feature, requests, success, errors
+                SELECT feature, requests, success, errors,
+                       admin_requests, admin_success, admin_errors
                 FROM runtime_feature_daily_stats
                 WHERE day = ? ORDER BY feature
                 """,
@@ -185,17 +240,32 @@ class SQLiteDailyReportStore:
             ).fetchall():
                 unique = connection.execute(
                     """
-                    SELECT COUNT(*) FROM runtime_feature_user_daily_stats
+                    SELECT COUNT(DISTINCT user_id)
+                    FROM runtime_feature_user_daily_stats
                     WHERE day = ? AND feature = ?
-                    """,
-                    (report_day, row["feature"]),
+                      AND user_id NOT GLOB '*[^0-9]*'
+                      AND CAST(user_id AS INTEGER) > 0
+                    """ + (
+                        f" AND user_id NOT IN ({','.join('?' for _ in excluded_admins)})"
+                        if excluded_admins else ""
+                    ),
+                    (report_day, row["feature"], *excluded_admins),
                 ).fetchone()[0]
-                features[row["feature"]] = {
+                user_values = {
                     "requests": int(row["requests"]),
                     "success": int(row["success"]),
                     "errors": int(row["errors"]),
                     "unique_users": int(unique),
                 }
+                admin_values = {
+                    "requests": int(row["admin_requests"]),
+                    "success": int(row["admin_success"]),
+                    "errors": int(row["admin_errors"]),
+                }
+                if any(user_values.values()):
+                    features[row["feature"]] = user_values
+                if any(admin_values.values()):
+                    admin_features[row["feature"]] = admin_values
             moderation = {
                 "available": False,
                 "mutes": 0,
@@ -245,8 +315,18 @@ class SQLiteDailyReportStore:
                 field: int(metrics[field]) if metrics is not None else 0
                 for field in fields
             }
+            admin = {
+                "requests": int(metrics["admin_requests"]) if metrics is not None else 0,
+                "ai_requests": int(metrics["admin_ai_requests"]) if metrics is not None else 0,
+                "tokens": int(metrics["admin_tokens"]) if metrics is not None else 0,
+                "prompt_tokens": int(metrics["admin_prompt_tokens"]) if metrics is not None else 0,
+                "completion_tokens": int(metrics["admin_completion_tokens"]) if metrics is not None else 0,
+                "by_usage_type": admin_usage,
+                "by_model": admin_models,
+                "feature_usage": admin_features,
+            }
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "date": report_day,
             "timezone": str(BOT_TZ),
             "period": {
@@ -268,7 +348,17 @@ class SQLiteDailyReportStore:
                 "by_model": models,
             },
             "acquisition": {"new_users_by_first_source": sources},
-            "product": {"ai_feature_usage": features},
+            "admin": admin,
+            "product": {
+                "ai_feature_usage": {
+                    name: values for name, values in features.items()
+                    if name in {"chat", "voice", "photo"}
+                },
+                "feature_usage": {
+                    name: values for name, values in features.items()
+                    if name not in {"chat", "voice", "photo"}
+                },
+            },
             "moderation": moderation,
         }
 
@@ -305,7 +395,7 @@ class SQLiteDailyReportStore:
                     report = json.load(stream)
                 if (
                     isinstance(report, dict)
-                    and report.get("schema_version") == 2
+                    and report.get("schema_version") == 3
                     and report.get("date") == report_day
                     and all(
                         key in report
@@ -349,6 +439,31 @@ class SQLiteDailyReportStore:
                 (report_day,),
             )
             return report_day
+
+    def summary_sent(self, report_day: str) -> bool:
+        """Return whether the summary was confirmed by Telegram for this report."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT summary_sent FROM runtime_daily_reports WHERE report_day = ?",
+                (report_day,),
+            ).fetchone()
+        return bool(row and row["summary_sent"])
+
+    def mark_summary_sent(self, report_day: str) -> None:
+        """Persist summary delivery before attempting the JSON document."""
+        with self._connection(write=True) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE runtime_daily_reports
+                SET summary_sent = 1
+                WHERE report_day = ? AND status = 'sending'
+                """,
+                (report_day,),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Daily report {report_day} is not in the sending state"
+                )
 
     def finish(
         self,

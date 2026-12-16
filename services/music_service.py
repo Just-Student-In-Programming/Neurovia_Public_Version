@@ -305,8 +305,25 @@ class MusicService:
 
         return results
 
+    @staticmethod
+    def _clean_provider_query_part(value: str) -> str:
+        """Remove Genius annotations while preserving meaningful title metadata."""
+        cleaned = str(value or "")
+        cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
+        cleaned = re.sub(
+            r"\(\s*(?:prod\.?\s*[^)]*|official(?:\s+[^)]*)?|lyrics?|lyric\s+video|remastered)\s*\)",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        return " ".join(cleaned.split())
+
     def _build_ydl_options(self, options: dict) -> dict:
         """Добавляет настройки внешних программ, если они доступны."""
+        extractor_args = options.setdefault("extractor_args", {})
+        youtube_args = extractor_args.setdefault("youtube", {})
+        youtube_args.setdefault("player_client", ["android_vr", "web"])
+
         if config.NODE_PATH:
             options["js_runtimes"] = {
                 "node": {
@@ -414,7 +431,7 @@ class MusicService:
 
                     duration = entry.get("duration") or 0
 
-                    if duration and not 40 <= duration <= 600:
+                    if duration and not 25 <= duration <= 600:
                         continue
 
                     url = next(
@@ -543,7 +560,7 @@ class MusicService:
 
                     duration = entry.get("duration") or 0
 
-                    if duration and not 40 <= duration <= 600:
+                    if duration and not 25 <= duration <= 600:
                         continue
 
                     url = next(
@@ -641,19 +658,6 @@ class MusicService:
                 return cached
 
         logger.info("[MUSIC][SEARCH][START] query_len=%s", len(query))
-
-        bad_words = [
-            "remix",
-            "speed up",
-            "sped up",
-            "slowed",
-            "cover",
-            "live",
-            "минус",
-            "караоке",
-        ]
-
-        user_wants_remix = any(word in query.lower() for word in bad_words)
 
         provider_kwargs = (
             {"cancel_event": cancel_event}
@@ -768,13 +772,6 @@ class MusicService:
                 seen_urls.add(url)
                 results.append(item)
 
-        if results and not user_wants_remix:
-            results.sort(
-                key=lambda item: any(
-                    word in item["title"].lower() for word in bad_words
-                )
-            )
-
         if results:
             results = self._enrich_youtube_metadata(
                 results,
@@ -801,6 +798,32 @@ class MusicService:
             ",".join(timed_out_sources) or "none",
         )
         return final_results
+
+    @staticmethod
+    def _candidate_significant_title_word_count(candidate: dict) -> int:
+        """Count meaningful words in the primary song title variant."""
+        ignored = {
+            "official", "audio", "video", "lyrics", "lyric", "music",
+            "клип", "песня", "трек", "officially", "hd", "4k",
+        }
+        stopwords = {
+            "на", "по", "за", "от", "до", "из", "не", "ни", "но",
+            "да", "ты", "он", "мы", "вы", "in", "on", "at", "to",
+            "of", "by", "my", "is", "it", "the", "and",
+        }
+        title = MusicService._clean_provider_query_part(
+            str(candidate.get("title") or "")
+        )
+        normalized = title.casefold().replace("ё", "е")
+        normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+        tokens = [
+            token for token in normalized.split()
+            if len(token) > 1 and token not in ignored
+        ]
+        significant_tokens = [
+            token for token in tokens if token not in stopwords
+        ]
+        return len(significant_tokens or tokens)
 
     @staticmethod
     def _candidate_title_overlap(track: dict, candidate: dict) -> float:
@@ -859,6 +882,40 @@ class MusicService:
         )
 
     @staticmethod
+    def _candidate_has_explicit_artist_mismatch(
+        track: dict,
+        expected_artist: str,
+    ) -> bool:
+        """Detect contradictory provider artist metadata without penalizing omissions."""
+        generic_values = {"youtube", "soundcloud", "vk", "unknown", "unknown artist"}
+
+        def normalize(value: object) -> str:
+            normalized = str(value or "").casefold().replace("ё", "е")
+            normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+            return " ".join(normalized.split())
+
+        expected = normalize(expected_artist)
+        evidence = {
+            normalize(track.get(field))
+            for field in ("artist", "channel", "uploader")
+        }
+        evidence.discard("")
+        evidence.difference_update(generic_values)
+        if not expected or not evidence:
+            return False
+
+        # Evaluate provider fields independently: a wrong uploader must not
+        # overrule an artist field that explicitly identifies the song.
+        evidence_scores = [
+            assess_music_candidate(
+                {"artist": value},
+                {"artist": expected_artist},
+            ).get("artist_match_score", 0.0)
+            for value in evidence
+        ]
+        return all(score < 0.5 for score in evidence_scores)
+
+    @staticmethod
     def _candidate_title_matches(track: dict, candidate: dict) -> bool:
         """Match provider results against any language variant of a song title."""
         ignored = {
@@ -910,13 +967,26 @@ class MusicService:
         if cancel_event is not None and cancel_event.is_set():
             return None
 
-        usable = [
-            item for item in candidates
-            if item.get("artist") and item.get("title")
-        ][:5]
+        usable = []
+        cleaned_queries = []
+        for candidate in candidates:
+            if not candidate.get("artist") or not candidate.get("title"):
+                continue
+            clean_artist = self._clean_provider_query_part(
+                str(candidate["artist"])
+            )
+            clean_title = self._clean_provider_query_part(
+                str(candidate["title"])
+            )
+            if not clean_artist or not clean_title:
+                continue
+            usable.append(candidate)
+            cleaned_queries.append((clean_artist, clean_title))
+            if len(usable) >= 5:
+                break
         cache_query = "\n".join(
-            f"{item['artist']} — {item['title']}"
-            for item in usable
+            f"{artist} — {title}"
+            for artist, title in cleaned_queries
         )
         cache = getattr(self, "_music_cache", None)
         if cache is not None and usable:
@@ -933,7 +1003,8 @@ class MusicService:
 
         futures = {}
         for index, song in enumerate(usable):
-            query = f"{song['artist']} {song['title']}".strip()
+            clean_artist, clean_title = cleaned_queries[index]
+            query = f"{clean_artist} {clean_title}".strip()
             logger.debug(
                 "[MUSIC][CANDIDATE][START] index=%s song=%s — %s",
                 index + 1,
@@ -1013,8 +1084,14 @@ class MusicService:
                     )
                     continue
 
+                clean_artist, clean_title = cleaned_queries[index]
+                matching_song = {
+                    **song,
+                    "artist": clean_artist,
+                    "title": clean_title,
+                }
                 for track in tracks:
-                    if not self._candidate_title_matches(track, song):
+                    if not self._candidate_title_matches(track, matching_song):
                         logger.debug(
                             "[MUSIC][CANDIDATE][FILTERED] unrelated provider result song=%s — %s title=%r source=%s",
                             song["artist"], song["title"], track.get("title"), source,
@@ -1022,17 +1099,26 @@ class MusicService:
                         continue
                     item = assess_music_candidate(
                         track,
-                        song,
-                        query=f"{song['artist']} {song['title']}",
+                        matching_song,
+                        query=f"{clean_artist} {clean_title}",
                     )
                     artist_in_title = self._candidate_artist_in_title(
-                        song["artist"],
+                        clean_artist,
                         str(track.get("title") or ""),
                     )
                     exact_title_match = (
-                        self._candidate_title_overlap(track, song) >= 1.0
+                        self._candidate_title_overlap(track, matching_song) >= 1.0
+                        and self._candidate_significant_title_word_count(
+                            matching_song
+                        ) >= 3
                     )
-                    if not (
+                    explicit_artist_mismatch = (
+                        self._candidate_has_explicit_artist_mismatch(
+                            track,
+                            clean_artist,
+                        )
+                    )
+                    if explicit_artist_mismatch or not (
                         item.get("artist_match_score", 0.0) >= 0.5
                         or artist_in_title
                         or exact_title_match
@@ -1247,39 +1333,60 @@ class MusicService:
             return None
 
         if usable:
-            song = usable[0]
-            try:
-                vk_results = self._vk_public_service.search_track(
-                    song["artist"],
-                    song["title"],
-                    max_results=min(2, max_results),
-                    cancel_event=cancel_event,
-                ) or []
-            except Exception:
-                logger.exception(
-                    "[MUSIC][CANDIDATES][VK_FALLBACK_ERROR] artist_len=%s title_len=%s",
-                    len(song["artist"]),
-                    len(song["title"]),
-                )
-                vk_results = []
+            vk_results: list[dict] = []
+            seen_vk_urls: set[str] = set()
+            songs_checked = 0
 
-            if cancel_event is not None and cancel_event.is_set():
-                return None
+            for song in usable:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                songs_checked += 1
 
-            if vk_results:
-                for track in vk_results:
+                try:
+                    candidate_results = self._vk_public_service.search_track(
+                        song["artist"],
+                        song["title"],
+                        max_results=min(2, max_results - len(vk_results)),
+                        cancel_event=cancel_event,
+                    ) or []
+                except Exception:
+                    logger.exception(
+                        "[MUSIC][CANDIDATES][VK_FALLBACK_ERROR] artist_len=%s title_len=%s",
+                        len(song["artist"]),
+                        len(song["title"]),
+                    )
+                    continue
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+
+                for track in candidate_results:
                     if cancel_event is not None and cancel_event.is_set():
                         return None
-                    track["matched_song"] = (
+                    track_url = track.get("url")
+                    if not track_url or track_url in seen_vk_urls:
+                        continue
+
+                    matched_track = dict(track)
+                    matched_track["matched_song"] = (
                         f"{song['artist']} — {song['title']}"
                     )
-                    track.update(
+                    matched_track.update(
                         assess_music_candidate(
-                            track,
+                            matched_track,
                             song,
                             query=f"{song['artist']} {song['title']}",
                         )
                     )
+                    vk_results.append(matched_track)
+                    seen_vk_urls.add(track_url)
+                    if len(vk_results) >= max_results:
+                        break
+
+                if len(vk_results) >= max_results:
+                    break
+
+            if vk_results:
                 final_results = vk_results[:max_results]
                 if cache is not None:
                     cache.set_search(
@@ -1289,8 +1396,9 @@ class MusicService:
                         final_results,
                     )
                 logger.info(
-                    "[MUSIC][CANDIDATES][VK_FALLBACK_SUCCESS] results=%s",
+                    "[MUSIC][CANDIDATES][VK_FALLBACK_SUCCESS] results=%s songs_checked=%s",
                     len(final_results),
+                    songs_checked,
                 )
                 return final_results
 

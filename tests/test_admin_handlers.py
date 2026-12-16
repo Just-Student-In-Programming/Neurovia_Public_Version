@@ -239,7 +239,7 @@ def test_neurovia_diagnostics_has_refresh_button_and_edits_same_message(monkeypa
     bot.registered["diagnostics"][1](allowed)
 
     markup = bot.replies[0][2]["reply_markup"]
-    assert markup.keyboard[0][0].text == "🔄 Обновить"
+    assert markup.keyboard[0][0].text == "Обновить"
     assert markup.keyboard[0][0].callback_data == "nvdiag:refresh"
     predicate, callback = bot.callback_handlers[0]
     call = SimpleNamespace(
@@ -366,14 +366,14 @@ def test_blacklist_is_read_only_and_unblock_command_shows_selectable_blocked_use
     bot.registered["unblock"][1](admin)
     unblock_text = bot.replies[-1][1]
     unblock_markup = bot.replies[-1][2]["reply_markup"]
-    assert "👤 <b>Blocked Person</b>" in unblock_text
+    assert "<b>Blocked Person</b>" in unblock_text
     assert "@blocked_user" in unblock_text
-    assert "🆔 <code>123</code>" in unblock_text
-    assert "🕒" in unblock_text
+    assert "<code>123</code>" in unblock_text
+    assert "<i>" in unblock_text
     assert "• <b>" not in unblock_text
     unblock_button = unblock_markup.keyboard[0][0]
     assert unblock_button.callback_data == "nvunblock:select:123"
-    assert unblock_button.text.startswith("🔓 Разблокировать")
+    assert unblock_button.text.startswith("Разблокировать")
 
 
 def test_unblock_list_requires_confirmation_and_only_initiator_can_confirm(monkeypatch):
@@ -425,7 +425,7 @@ def test_unblock_list_requires_confirmation_and_only_initiator_can_confirm(monke
     assert repository.actions == []
     assert "ПОДТВЕРЖДЕНИЕ РАЗБЛОКИРОВКИ" in bot.edits[-1][0]
     confirm_button = bot.edits[-1][1]["reply_markup"].keyboard[0][0]
-    assert confirm_button.text == "✅ Да, разблокировать"
+    assert confirm_button.text == "Да, разблокировать"
 
     token = confirm_button.callback_data.rsplit(":", 1)[1]
     unauthorized_call = SimpleNamespace(
@@ -497,7 +497,7 @@ def test_unblock_confirmation_cancel_does_not_change_block_status(monkeypatch):
 
     assert repository.blocked is True
     assert bot.sent_messages == []
-    assert bot.edits[-1][0] == "❌ Разблокировка отменена."
+    assert bot.edits[-1][0] == "Разблокировка отменена."
 
 
 def test_repeated_block_is_noop_and_does_not_notify_or_write_again(monkeypatch):
@@ -592,7 +592,7 @@ def test_blacklist_does_not_show_next_page_for_exactly_five_users(monkeypatch):
     bot.registered["blacklist"][1](admin)
     markup = bot.replies[-1][2]["reply_markup"]
     assert all(
-        button.text != "➡️"
+        button.text != "Вперёд"
         for row in markup.keyboard for button in row
     )
 
@@ -665,7 +665,7 @@ def test_blacklist_shows_next_page_when_eleventh_user_exists(monkeypatch):
     markup = bot.replies[-1][2]["reply_markup"]
 
     assert any(
-        button.text == "➡️"
+        button.text == "Вперёд"
         for row in markup.keyboard for button in row
     )
 
@@ -697,7 +697,7 @@ def test_user_card_displays_block_timestamp_and_actor(monkeypatch):
     bot.registered["user"][1](admin)
 
     rendered = bot.replies[-1][1]
-    assert "<b>👤 NEUROVIA · КАРТОЧКА</b>" in rendered
+    assert "<b>NEUROVIA · КАРТОЧКА</b>" in rendered
     assert "01.12.2026 13:30:00 МСК" in rendered
     assert "<code>900</code>" in rendered
 
@@ -733,7 +733,7 @@ def test_moderation_panel_has_user_buttons_and_page_navigation(monkeypatch):
     bot.registered["moderation"][1](admin)
 
     text, kwargs = bot.replies[-1][1], bot.replies[-1][2]
-    assert "<b>🛡 NEUROVIA · МОДЕРАЦИЯ</b>" in text
+    assert "<b>NEUROVIA · МОДЕРАЦИЯ</b>" in text
     buttons = [button for row in kwargs["reply_markup"].keyboard for button in row]
     assert any(button.callback_data == "nvadmin:user:0" for button in buttons)
     assert any(button.callback_data == "nvadmin:moderation:1" for button in buttons)
@@ -871,15 +871,33 @@ def test_monthly_users_command_and_callback_pagination(monkeypatch):
     monkeypatch.setattr(config, "ADMIN_IDS", frozenset({2021352821}))
 
     class MonthlyRepository:
-        def count_monthly_users(self, *, days=30):
+        def count_monthly_users(
+            self, *, days=30, exclude_user_ids=None, only_user_ids=None
+        ):
             assert days == 30
+            if only_user_ids is not None:
+                assert only_user_ids == {2021352821}
+                return 1
+            assert exclude_user_ids == {2021352821}
             return 11
 
         def find_user_id_by_username(self, username):
             assert username == "@tester"
             return 777
 
-        def list_monthly_users(self, *, limit=10, offset=0, days=30):
+        def list_monthly_users(
+            self, *, limit=10, offset=0, days=30,
+            exclude_user_ids=None, only_user_ids=None,
+        ):
+            if only_user_ids is not None:
+                assert only_user_ids == {2021352821}
+                return [{
+                    "user_id": 2021352821, "username": "admin",
+                    "first_name": "Admin", "last_name": None,
+                    "is_blocked": False, "mute_until": None,
+                    "total_messages": 0, "last_seen_at": None,
+                }]
+            assert exclude_user_ids == {2021352821}
             return [
                 {
                     "user_id": user_id,
@@ -936,6 +954,38 @@ def test_monthly_users_command_and_callback_pagination(monkeypatch):
     )
     callback(call)
     assert "Страница 2 из 2" in bot.edits[-1][0]
+
+    admin_call = SimpleNamespace(
+        id="monthly-admins",
+        data="nvadmin:admins:0",
+        from_user=admin_message.from_user,
+        message=SimpleNamespace(chat=admin_message.chat, message_id=99),
+    )
+    predicate, callback = next(
+        pair for pair in bot.callback_handlers if pair[0](admin_call)
+    )
+    callback(admin_call)
+    assert "АДМИНИСТРАТОРЫ (30 ДНЕЙ)" in bot.edits[-1][0]
+    assert "ID: <code>2021352821</code>" in bot.edits[-1][0]
+    admin_buttons = [
+        button.callback_data
+        for row in bot.edits[-1][1]["reply_markup"].keyboard
+        for button in row
+    ]
+    assert "nvadmin:user:2021352821" in admin_buttons
+    assert "nvadmin:users:0" in admin_buttons
+
+    user_without_args = SimpleNamespace(
+        from_user=admin_message.from_user,
+        chat=admin_message.chat,
+        text="/user",
+    )
+    bot.registered["user"][1](user_without_args)
+    assert bot.replies[-1][1] == (
+        "Использование: /user [TELEGRAM_ID|@username] "
+        "(список пользователей: /users)"
+    )
+    assert "ПОЛЬЗОВАТЕЛИ (30 ДНЕЙ)" not in bot.replies[-1][1]
 
 
 def test_user_command_resolves_username_and_renders_visit_statistics(monkeypatch):

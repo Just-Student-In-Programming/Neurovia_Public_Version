@@ -936,3 +936,51 @@ def test_first_callback_interaction_is_counted_and_notified_with_chat_source(tmp
     assert len(bot.messages) == 1
     assert "Источник: Личные сообщения" in bot.messages[0][1]
     assert repository.get_user_summary(765432)["total_messages_30d"] == 1
+
+
+def test_limit_warnings_are_suppressed_in_silent_admin_chat_but_sent_in_admin_dm(
+    monkeypatch,
+):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({123}))
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -100123)
+    monkeypatch.setattr(config, "SILENT_CHAT_IDS", frozenset({-100123}))
+    bot = FakeBot()
+    coordinator = ModerationCoordinator(bot, repository=None)
+    decision = type("Decision", (), {
+        "reason": "rate_limit",
+        "retry_after": 42.0,
+    })()
+
+    coordinator.handle_limit_warning(123, "text", 5, 5, -100123, 42.0)
+    coordinator._send_action_warning(123, -100123, "help", 2, 5, 42.0)
+    coordinator._send_first_warning(-100123, decision, "text")
+
+    assert bot.messages == []
+    assert coordinator._last_warning_at == {}
+
+    update = make_message(user_id=123, chat_id=123)
+    with request_context(update):
+        coordinator.handle_limit_warning(123, "text", 5, 5, 123, 42.0)
+        flush_deferred_actions()
+
+    assert len(bot.messages) == 1
+    assert bot.messages[0][0] == 123
+    assert "~42 сек." in bot.messages[0][1]
+
+
+def test_action_warning_uses_dynamic_window_reset_timer(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "SILENT_CHAT_IDS", frozenset())
+    bot = FakeBot()
+    coordinator = ModerationCoordinator(bot, repository=None)
+    update = make_message(user_id=456, chat_id=456)
+
+    with request_context(update):
+        coordinator._send_action_warning(456, 456, "help", 2, 5, 42.0)
+        flush_deferred_actions()
+
+    assert len(bot.messages) == 1
+    assert "До сброса счётчика: ~42 сек. (окно 60 сек.)" in bot.messages[0][1]

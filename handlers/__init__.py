@@ -181,6 +181,7 @@ def register_handlers(
         on_music_search=execute_music_search,
         cancel_music_search=cancel_music_search,
         request_guard=request_guard,
+        cancel_popular_search=cancel_popular_search,
     )
 
     register_message_handlers(

@@ -19,7 +19,7 @@ def test_console_help_uses_shared_catalogue_and_lists_all_commands():
 def test_console_accepts_slash_prefix_and_reports_uptime():
     console = TerminalConsole()
     with patch("core.terminal_console.format_uptime", return_value="00ч 00м"):
-        assert console.execute("/uptime") == "🟢 Время работы консоли: 00ч 00м"
+        assert console.execute("/uptime") == "Время работы консоли: 00ч 00м"
 
 
 def test_console_clear_is_a_client_side_action():
@@ -34,7 +34,7 @@ def test_console_exit_only_closes_console_client():
 
 def test_console_unknown_command_has_consistent_warning():
     console = TerminalConsole()
-    assert console.execute("format c:") == "⚠️ Неизвестная команда. Введи help."
+    assert console.execute("format c:") == "Неизвестная команда. Введи help."
 
 
 

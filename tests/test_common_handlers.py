@@ -920,3 +920,38 @@ def test_ai_metrics_normalize_chat_and_sticker_feature_names(monkeypatch):
         )
 
     assert [item[2] for item in recorded] == ["chat", "photo"]
+
+
+def test_send_ai_text_restores_reply_keyboard_only_in_private_chats(monkeypatch):
+    private_keyboard = object()
+    delivered = []
+
+    class Renderer:
+        def __init__(self, _bot):
+            pass
+
+        def send(self, chat_id, text, **kwargs):
+            delivered.append((chat_id, text, kwargs))
+            return []
+
+    monkeypatch.setattr(common, "MessageRenderer", Renderer)
+    monkeypatch.setattr(
+        common,
+        "build_main_keyboard",
+        lambda chat_id: private_keyboard if chat_id > 0 else object(),
+    )
+
+    common._send_ai_text(object(), 123, "private answer")
+    common._send_ai_text(object(), -100123, "group answer")
+
+    assert delivered[0][2]["reply_markup"] is private_keyboard
+    assert delivered[1][2]["reply_markup"] is None
+
+    custom_keyboard = object()
+    common._send_ai_text(
+        object(),
+        123,
+        "custom keyboard answer",
+        reply_markup=custom_keyboard,
+    )
+    assert delivered[2][2]["reply_markup"] is custom_keyboard

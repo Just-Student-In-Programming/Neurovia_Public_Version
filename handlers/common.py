@@ -6,9 +6,9 @@ import math
 import threading
 import time
 
-from core.time_utils import format_tg_datetime
-
 from core.request_context import get_request_started_at, start_context_thread
+from core.time_utils import format_tg_datetime
+from handlers.keyboards import build_main_keyboard
 from presentation import MessageRenderer
 from presentation.telegram_delivery import TelegramDeliveryError
 from services.runtime_metrics import get_runtime_metrics, reset_current_user, set_current_user
@@ -54,7 +54,7 @@ def send_quota_notice(
     if feature == "voice":
         if daily:
             text = (
-                "⚠️ Распознавание голосовых сообщений временно недоступно: "
+                "Распознавание голосовых сообщений временно недоступно: "
                 "дневная квота исчерпана. Текстовые сообщения и фотографии "
                 "по-прежнему работают."
             )
@@ -66,7 +66,7 @@ def send_quota_notice(
     elif feature == "photo":
         if daily:
             text = (
-                "⚠️ Обработка фотографий временно недоступна: дневная квота "
+                "Обработка фотографий временно недоступна: дневная квота "
                 "исчерпана. Текстовые сообщения и голосовые сообщения "
                 "по-прежнему работают."
             )
@@ -77,7 +77,7 @@ def send_quota_notice(
             text = f"Обработка фотографий временно ограничена. Попробуй через {seconds} сек."
     elif daily:
         text = (
-            "⚠️ Neurovia временно недоступна: дневная квота ИИ исчерпана. "
+            "Neurovia временно недоступна: дневная квота ИИ исчерпана. "
             "Попробуй снова после обновления дневного лимита."
         )
     elif exc.retry_after is None:
@@ -191,14 +191,14 @@ def send_request_guard_notice(bot, chat_id: int, decision, *, category: str) -> 
         label = "всех запросов к Neurovia" if decision.reason == "global_rate_limit" else labels.get(category, "запросов")
         retry_after = getattr(decision, "retry_after", 0.0) or 0.0
         text = (
-            "⛔ ЛИМИТ ЗАПРОСОВ ИСЧЕРПАН\n\n"
+            "ЛИМИТ ЗАПРОСОВ ИСЧЕРПАН\n\n"
             f"Лимит: {limit if limit is not None else 'достигнут'} для {label} за 60 секунд.\n"
             f"Повторить попытку можно через {format_delay(retry_after)}."
         )
     else:
         retry_after = getattr(decision, "retry_after", 0.0) or 0.0
         text = (
-            "⛔ ЗАПРОС ВРЕМЕННО НЕ ПРИНЯТ\n\n"
+            "ЗАПРОС ВРЕМЕННО НЕ ПРИНЯТ\n\n"
             "Сейчас Neurovia обрабатывает максимально допустимое количество запросов.\n"
             f"Попробуй снова через {format_delay(retry_after)}."
         )
@@ -383,9 +383,16 @@ def _send_ai_text(
     chat_id: int,
     text: str,
     role: str | None = None,
+    reply_markup=None,
 ) -> list:
     """Deliver AI output through the shared Telegram renderer."""
-    return MessageRenderer(bot).send(chat_id, text)
+    if reply_markup is None and chat_id > 0:
+        reply_markup = build_main_keyboard(chat_id)
+    return MessageRenderer(bot).send(
+        chat_id,
+        text,
+        reply_markup=reply_markup,
+    )
 
 
 def process_ai_message(
@@ -451,9 +458,7 @@ def process_ai_message(
     status = "failed"
 
     try:
-        user_context_token = set_current_user(
-            actor_id if actor_id else (abs(chat_id) if chat_id else None)
-        )
+        user_context_token = set_current_user(actor_id)
         if owns_typing_status:
             typing_thread = _start_typing_worker(bot, chat_id, stop_event)
         result = ai_service.generate(
@@ -616,7 +621,7 @@ def process_ai_message(
             }.get(request_type, request_type)
             get_runtime_metrics().record_request(
                 status,
-                actor_id if actor_id else abs(chat_id),
+                actor_id,
                 feature=feature_name,
             )
         except Exception:

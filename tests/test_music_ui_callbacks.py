@@ -65,21 +65,23 @@ def make_environment(cancel_popular_search=None):
     bot = FakeBot()
     pending = ModeManager()
     lyrics_service = MagicMock()
+    ai_service = MagicMock()
     register_music = music_handlers.register_music_handlers(
         bot,
-        ai_service=MagicMock(),
+        ai_service=ai_service,
         music_service=MagicMock(),
         lyrics_service=lyrics_service,
         music_pending=pending,
         cancel_popular_search=cancel_popular_search,
     )
     bot.lyrics_service = lyrics_service
+    bot.ai_service = ai_service
     show_menu = next(
         function
         for options, function in bot.message_handlers
         if options.get("func") is not None
         and options["func"](SimpleNamespace(
-            text="🎧 Найти и скачать песню",
+            text="Поиск музыки",
             chat=SimpleNamespace(id=-100123),
             from_user=SimpleNamespace(id=111),
         ))
@@ -102,7 +104,7 @@ def make_message(chat_id, user_id):
             last_name=None,
             username=None,
         ),
-        text="🎧 Найти и скачать песню",
+        text="Поиск музыки",
     )
 
 
@@ -118,13 +120,33 @@ def make_callback(chat_id, user_id, message_id, action, callback_id):
     )
 
 
+def test_music_reject_markup_is_omitted_without_a_valid_session_owner():
+    for owner_id in (None, 0, -1, True):
+        session = music_handlers.MusicSearchSession(
+            session_id=123,
+            cancel_event=threading.Event(),
+            owner_id=owner_id,
+        )
+        assert music_handlers._build_music_reject_markup(session) is None
+
+    session = music_handlers.MusicSearchSession(
+        session_id=123,
+        cancel_event=threading.Event(),
+        owner_id=456,
+    )
+    markup = music_handlers._build_music_reject_markup(session)
+    callback_data = markup.keyboard[0][0].callback_data
+    assert callback_data == "music_reject_123_456"
+    assert "None" not in callback_data
+
+
 def test_anonymous_group_sender_gets_single_message_music_guidance():
     bot, _pending, show_menu, _handle_callback, _register_music = make_environment()
     message = SimpleNamespace(
         chat=SimpleNamespace(id=-100123),
         from_user=SimpleNamespace(id=1087968824, username="GroupAnonymousBot"),
         sender_chat=SimpleNamespace(id=-100123),
-        text="🎧 Найти и скачать песню",
+        text="Поиск музыки",
     )
 
     show_menu(message)
@@ -274,7 +296,7 @@ def test_music_menu_has_exactly_three_requested_actions(monkeypatch):
     markup = bot.sent[-1][2]["reply_markup"]
     labels = [button.text for row in markup.keyboard for button in row]
     callbacks = [button.callback_data for row in markup.keyboard for button in row]
-    assert labels == ["🎧 Найти и скачать песню", "📖 Получить весь текст песни", "🎵 Продолжить песню"]
+    assert labels == ["Найти и скачать песню", "Получить весь текст песни", "Продолжить песню"]
     assert callbacks == ["music_search", "music_lyrics", "music_continue"]
 
 
@@ -299,7 +321,7 @@ def test_lyrics_pages_split_oversized_lines_without_losing_words():
 def test_lyrics_pages_include_page_counter():
     pages = music_handlers.split_lyrics_pages("Первый куплет.\n\nПрипев.", max_chars=12)
     assert music_handlers.format_lyrics_page(pages, 0).startswith(
-        f"📖 Текст · Страница 1/{len(pages)}"
+        f"Текст · Страница 1/{len(pages)}"
     )
 
 
@@ -351,6 +373,15 @@ def test_lrclib_text_is_paginated_and_navigation_edits_the_same_message(monkeypa
         time.sleep(0.01)
 
     assert success_marker in caplog.text, "LRCLIB lookup worker did not finish successfully"
+    bot.ai_service.remember_song.assert_called_once_with(
+        chat_id,
+        {
+            "artist": "Тестовый исполнитель",
+            "title": "Тестовая песня",
+            "url": "",
+        },
+        actor_id=user_id,
+    )
     page_entry = next(
         (item for item in reversed(bot.sent) if "Страница 1/" in item[1]),
         None,
@@ -787,7 +818,7 @@ def test_lyrics_refinement_stays_in_lyrics_lookup_and_never_searches_audio(monke
         for options, function in bot.message_handlers
         if options.get("func") is not None
         and options["func"](SimpleNamespace(
-            text="🎧 Найти и скачать песню",
+            text="Поиск музыки",
             chat=SimpleNamespace(id=-100123),
             from_user=SimpleNamespace(id=111),
         ))
@@ -1025,3 +1056,185 @@ def test_music_ui_screen_cache_evicts_oldest_entry_when_full(monkeypatch):
     show_menu(make_message(-100123, 333))
 
     assert (-100123, oldest_message_id) in bot.deleted
+
+
+
+def test_song_candidate_callback_uses_candidate_aware_audio_search(monkeypatch):
+    monkeypatch.setattr(music_handlers, "record_user_callback", lambda _call: None)
+    bot = FakeBot()
+    pending = ModeManager()
+    lyrics_service = MagicMock()
+    music_service = MagicMock()
+    candidate = {
+        "artist": "Artist A",
+        "title": "Track A",
+        "url": "https://genius.com/track-a",
+        "_match_score": 0.6,
+    }
+    lyrics_service.search.return_value = {
+        "candidates": [
+            candidate,
+            {
+                "artist": "Artist B",
+                "title": "Track B",
+                "url": "https://genius.com/track-b",
+                "_match_score": 0.5,
+            },
+        ]
+    }
+    search_started = threading.Event()
+
+    def search_candidates(candidates, max_results=5, cancel_event=None):
+        search_started.set()
+        return [{
+            "title": "Track A",
+            "artist": "Artist A",
+            "url": "https://example.com/track-a.mp3",
+            "duration": 120,
+            "source": "VK",
+        }]
+
+    music_service.search_candidates.side_effect = search_candidates
+    class FakeRequestGuard:
+        reject_requests = False
+
+        def try_acquire(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                allowed=not self.reject_requests,
+                reason="test_rejection",
+                moderation_handled=True,
+                limit_warning=False,
+            )
+
+        def notify_limit_warning(self, *_args, **_kwargs):
+            pass
+
+        def release(self, *_args, **_kwargs):
+            pass
+
+    request_guard = FakeRequestGuard()
+    ai_service = MagicMock()
+    remember_started = threading.Event()
+    release_remember = threading.Event()
+
+    def remember_song(*_args, **_kwargs):
+        remember_started.set()
+        assert release_remember.wait(timeout=3)
+
+    ai_service.remember_song.side_effect = remember_song
+    execute_search, handle_refinement, cancel_search = (
+        music_handlers.register_music_handlers(
+            bot,
+            ai_service=ai_service,
+            music_service=music_service,
+            lyrics_service=lyrics_service,
+            music_pending=pending,
+            request_guard=request_guard,
+        )
+    )
+    chat_id, user_id = -100123, 111
+
+    try:
+        execute_search(
+            chat_id,
+            "несколько слов из нужной песни",
+            actor_id=user_id,
+        )
+
+        deadline = time.monotonic() + 3
+        choice_message = None
+        while time.monotonic() < deadline:
+            choice_message = next(
+                (
+                    item for item in reversed(bot.sent)
+                    if "Выбери нужную песню" in item[1]
+                ),
+                None,
+            )
+            if choice_message is not None:
+                break
+            time.sleep(0.01)
+        assert choice_message is not None
+
+        button = choice_message[2]["reply_markup"].keyboard[0][0]
+        callback_handler = next(
+            function
+            for options, function in bot.callback_handlers
+            if options.get("func") is not None
+            and options["func"](SimpleNamespace(data="song_1_0"))
+        )
+        callback = SimpleNamespace(
+            id="choose-song",
+            data=button.callback_data,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id),
+                message_id=choice_message[3].message_id,
+            ),
+            from_user=SimpleNamespace(id=user_id),
+        )
+
+        # A foreign group member cannot reserve another user's candidate.
+        foreign_callback = SimpleNamespace(
+            id="foreign-song-choice",
+            data=button.callback_data,
+            message=callback.message,
+            from_user=SimpleNamespace(id=user_id + 1),
+        )
+        callback_handler(foreign_callback)
+        music_service.search_candidates.assert_not_called()
+
+        # A rejected RequestGuard admission must release the temporary phase
+        # reservation so the owner can retry the same candidate.
+        request_guard.reject_requests = True
+        callback_handler(callback)
+        request_guard.reject_requests = False
+        ai_service.remember_song.assert_not_called()
+
+        first_callback = threading.Thread(
+            target=callback_handler,
+            args=(callback,),
+        )
+        first_callback.start()
+        assert remember_started.wait(timeout=3)
+
+        # Replay the same button while the first worker is processing the
+        # selected candidate. The duplicate must not launch another search.
+        duplicate_callback = SimpleNamespace(
+            id="choose-song-duplicate",
+            data=button.callback_data,
+            message=callback.message,
+            from_user=callback.from_user,
+        )
+        callback_handler(duplicate_callback)
+        release_remember.set()
+        first_callback.join(timeout=3)
+        assert not first_callback.is_alive()
+        ai_service.remember_song.assert_called_once()
+
+        assert search_started.wait(timeout=3)
+        music_service.search_candidates.assert_called_once()
+        assert music_service.search_candidates.call_args.args[0] == [{
+            "artist": "Artist A",
+            "title": "Track A",
+        }]
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not any(
+            "Выбери подходящую песню" in item[1] for item in bot.sent
+        ):
+            time.sleep(0.01)
+        assert any(
+            "Выбери подходящую песню" in item[1] for item in bot.sent
+        )
+
+        # A fresh four-word-plus message is routed onward, not appended
+        # to the already displayed audio candidate session.
+        assert handle_refinement(
+            chat_id,
+            "Незнакомая композиция звучит очень странно сегодня вечером",
+            actor_id=user_id,
+        ) is False
+        music_service.search_candidates.assert_called_once()
+    finally:
+        release_remember.set()
+        cancel_search(shutdown=True, wait_timeout=2)

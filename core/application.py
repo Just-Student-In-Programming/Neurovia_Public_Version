@@ -33,7 +33,7 @@ PENDING_UPDATE_PAGE_SIZE = 100
 PENDING_ACTIVITY_REPORT_MAX_USERS = 100
 PENDING_ACTIVITY_REPORT_CHUNK_DELAY_SECONDS = 3.1
 PENDING_UPDATE_NOTIFICATION = (
-    "🟢 Neurovia снова в сети!\n\n"
+    "Neurovia снова в сети!\n\n"
     "Сообщение, отправленное во время перерыва, не обрабатывалось. "
     "Если твой вопрос ещё актуален — отправь его ещё раз.\n"
 )
@@ -223,6 +223,7 @@ class Application:
 
         return {
             "user_id": str(user_id),
+            "is_admin": user_id in config.ADMIN_IDS,
             "event_type": event_type,
             "chat_type": chat_type,
             "sender": sender,
@@ -256,7 +257,12 @@ class Application:
         queue_drained: bool,
     ) -> None:
         """Sends an aggregate-only startup report to the configured admin chat."""
-        if not activity["users"] and self.pending_activity_report_service is None:
+        admin_interactions = int(activity.get("admin_interactions", 0) or 0)
+        if (
+            not activity["users"]
+            and not admin_interactions
+            and self.pending_activity_report_service is None
+        ):
             return
         if not config.ADMIN_CHAT_ID:
             logger.warning(
@@ -285,9 +291,9 @@ class Application:
                     else new_users
                 ).append(user_data)
 
-        lines = ["📊 Neurovia — активность во время простоя"]
+        lines = ["Neurovia — активность во время простоя"]
         if not activity["users"]:
-            lines.append("За время простоя обращений не было.")
+            lines.append("За время простоя обращений от пользователей не было.")
         else:
             lines.extend([
                 f"Уникальных людей: {len(activity['users'])}",
@@ -297,11 +303,13 @@ class Application:
                 f"Сообщений и команд: {activity['messages']}",
                 f"Нажатий inline-кнопок: {activity['callbacks']}",
             ])
+        if admin_interactions:
+            lines.append(f"Обращений администраторов: {admin_interactions}")
         if unknown:
             lines.append(f"Статус регистрации не удалось определить: {len(unknown)}")
         if not queue_drained:
             lines.append(
-                "⚠️ Очередь Telegram обработана не полностью; статистика неполная."
+                "Очередь Telegram обработана не полностью; статистика неполная."
             )
 
         remaining_user_slots = PENDING_ACTIVITY_REPORT_MAX_USERS
@@ -395,6 +403,8 @@ class Application:
 
     def _flush_pending_updates(self, bot_username: str | None) -> None:
         """Подтверждает накопленные updates и уведомляет подходящие чаты один раз."""
+        from handlers.keyboards import build_main_keyboard
+
         cutoff_ts = time.time() - PENDING_UPDATE_MAX_AGE_SECONDS
         next_offset = None
         scanned_updates = 0
@@ -405,6 +415,7 @@ class Application:
             "total": 0,
             "messages": 0,
             "callbacks": 0,
+            "admin_interactions": 0,
         }
 
         queue_drained = False
@@ -450,23 +461,26 @@ class Application:
                     bot_username,
                 )
                 if activity_event is not None:
-                    user_id = activity_event["user_id"]
-                    user_data = activity["users"].setdefault(
-                        user_id,
-                        {
-                            "user_id": user_id,
-                            "sender": activity_event["sender"],
-                            "chat_types": set(),
-                        },
-                    )
-                    user_data["chat_types"].add(activity_event["chat_type"])
-                    activity["total"] += 1
-                    event_counter = (
-                        "callbacks"
-                        if activity_event["event_type"] == "callback"
-                        else "messages"
-                    )
-                    activity[event_counter] += 1
+                    if activity_event.get("is_admin"):
+                        activity["admin_interactions"] += 1
+                    else:
+                        user_id = activity_event["user_id"]
+                        user_data = activity["users"].setdefault(
+                            user_id,
+                            {
+                                "user_id": user_id,
+                                "sender": activity_event["sender"],
+                                "chat_types": set(),
+                            },
+                        )
+                        user_data["chat_types"].add(activity_event["chat_type"])
+                        activity["total"] += 1
+                        event_counter = (
+                            "callbacks"
+                            if activity_event["event_type"] == "callback"
+                            else "messages"
+                        )
+                        activity[event_counter] += 1
 
                 message = getattr(update, "message", None)
                 if message is None:
@@ -565,7 +579,11 @@ class Application:
         notified_chats = 0
         for chat_id in chat_recipients:
             try:
-                self.bot.send_message(chat_id, PENDING_UPDATE_NOTIFICATION)
+                self.bot.send_message(
+                    chat_id,
+                    PENDING_UPDATE_NOTIFICATION,
+                    reply_markup=build_main_keyboard(chat_id),
+                )
             except Exception as error:
                 if getattr(error, "error_code", None) == 403 or getattr(
                     getattr(error, "result", None), "status_code", None

@@ -1,55 +1,56 @@
 # Neurovia
 
-**Neurovia** — персональный Telegram-бот для общения с ИИ, музыки, работы с мультимедиа и административного управления.
-
 <p align="center">
   <img src="assets/neurovia-banner.png" alt="Neurovia AI" width="100%">
 </p>
 
-Документация описывает возможности текущей реализации в ветке `work/runtime-consistency`. Если текст расходится с кодом, источником истины является код.
+[English](README.md) ┬╖ [╨а╤Г╤Б╤Б╨║╨╕╨╣](README.ru.md)
 
-## Возможности
+**Neurovia** is a multifunctional Telegram bot for AI conversations, music discovery, multimedia processing, and application management.
 
-- **ИИ и общение:** диалог с историей, тематические роли, помощь с обучением и программированием, перевод, тексты и шутки.
-- **Музыка:** поиск и загрузка аудио, поиск текстов песен, продолжение песни, распознавание музыки и подбор популярных треков исполнителя.
-- **Мультимедиа:** анализ фотографий и стикеров, распознавание речи из голосовых сообщений.
-- **Пользовательские инструменты:** главное меню, очистка истории и отмена музыкальных операций.
-- **Администрирование:** реестр пользователей, карточки, модерация, диагностика API и контроль доступа.
-- **Эксплуатация:** лимиты запросов, постоянные квоты Groq, SQLite-кэш, метрики, Silent Chat и отдельный Control Manager.
+> The documentation describes the implementation in the current release. If documentation and code differ, the code is the source of truth.
 
-Подробный перечень сценариев, команд и ограничений: [Каталог возможностей](docs/FEATURES.md).
+## Features
 
-## Документация
+- **AI assistant:** conversational AI with history, specialized roles, help with learning and programming, translation, writing, and humor.
+- **Music:** audio search and downloads, song lyrics, track continuation, music recognition, and popular-track discovery for artists.
+- **Multimedia:** photo and sticker analysis, speech recognition for Telegram voice messages.
+- **User tools:** interactive main menu, conversation history cleanup, and cancellation of music operations.
+- **Administration:** user registry, user profiles, moderation, API diagnostics, and access control.
+- **Operations:** request limits, persistent Groq quotas, SQLite caching, metrics, Silent Chat, and a separate Control Manager.
 
-| Документ | Содержание |
+See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, and limitations.
+
+## Documentation
+
+| Document | Description |
 |---|---|
-| [Каталог возможностей](docs/FEATURES.md) | Что умеет бот, пользовательские сценарии, команды и административные инструменты |
-| [Конфигурация](docs/CONFIGURATION.md) | Переменные окружения, обязательные и необязательные настройки |
-| [Руководство разработчика](docs/DEVELOPMENT.md) | Архитектура, правила изменений, тесты и инженерные соглашения |
-| [Control Manager](docs/CONTROL_MANAGER.md) | Удалённое управление основным процессом |
-| [Архитектурные решения](docs/adr/README.md) | Зафиксированные решения по SQLite, IPC, квотам и очереди задач |
-| [Инструкции AI-разработчику](AGENTS.md) | Правила работы с кодовой базой |
+| [Feature Catalog](docs/FEATURES.md) | Bot capabilities, user scenarios, commands, and administrative tools |
+| [Configuration](docs/CONFIGURATION.md) | Environment variables and required/optional settings |
+| [Developer Guide](docs/DEVELOPMENT.md) | Architecture, contribution rules, tests, and engineering conventions |
+| [Control Manager](docs/CONTROL_MANAGER.md) | Remote management of the main process |
+| [Architecture Decision Records](docs/adr/README.md) | Decisions about SQLite, IPC, quotas, and task queues |
 
-## Технологии
+## Technology Stack
 
 - Python 3.11+
 - pyTelegramBotAPI, Groq API
 - yt-dlp, ytmusicapi, ShazamIO, LyricsGenius
 - Pillow, psutil, requests
 - SQLite
-- FFmpeg/FFprobe; Node.js может потребоваться отдельным сценариям YouTube
+- FFmpeg/FFprobe; Node.js may be required for certain YouTube scenarios
 
-## Требования
+## Requirements
 
-- Python 3.11 или новее.
-- Telegram Bot Token и Groq API Key.
-- Доступ в интернет.
-- FFmpeg и FFprobe для обработки аудио.
-- Node.js — при необходимости, в зависимости от окружения и сценария YouTube.
+- Python 3.11 or newer.
+- A Telegram Bot Token and a Groq API Key.
+- Internet access.
+- FFmpeg and FFprobe for audio processing.
+- Node.js when required by the selected YouTube workflow and environment.
 
-## Быстрый запуск (PowerShell)
+## Quick Start (PowerShell)
 
-Из корневой папки проекта:
+Run these commands from the project root:
 
 ```powershell
 python -m venv .venv
@@ -59,24 +60,24 @@ python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Заполни в `.env` обязательные `TELEGRAM_TOKEN` и `GROQ_API_KEY`, затем запусти:
+Set the required `TELEGRAM_TOKEN` and `GROQ_API_KEY` values in `.env`, then start the bot:
 
 ```powershell
 python main.py
 ```
 
-Если активация окружения запрещена политикой PowerShell, используй интерпретатор напрямую:
+If PowerShell blocks virtual-environment activation, use the interpreter directly:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py
 ```
 
-Все настройки описаны в [`.env.example`](.env.example) и [руководстве по конфигурации](docs/CONFIGURATION.md). Не публикуй `.env`, токены и ключи.
+All settings are documented in [`.env.example`](.env.example) and the [configuration guide](docs/CONFIGURATION.md). Never commit `.env` files, tokens, or API keys.
 
-## Проверки
+## Tests and Code Quality
 
-Установи зависимости разработки и запусти тесты:
+Install development dependencies and run:
 
 ```powershell
 python -m pip install -r requirements-dev.txt
@@ -84,10 +85,23 @@ python -m pytest -q
 ruff check .
 ```
 
-## Данные и журналы
+## Data and Logs
 
-- `storage/data/neurovia.sqlite3` — пользователи, история, квоты Groq, модерация и метрики.
-- `storage/data/music_cache.sqlite3` — музыкальные метаданные и результаты поиска.
-- `logs/` — журналы основного приложения и Control Manager.
+- `storage/data/neurovia.sqlite3` тАФ users, conversation history, Groq quotas, moderation, and metrics.
+- `storage/data/music_cache.sqlite3` тАФ music metadata and search results.
+- `logs/` тАФ application and Control Manager logs.
 
-Не удаляй базы SQLite и WAL-файлы при работающем приложении. Локальные данные, медиа, журналы и секреты не должны попадать в Git.
+Do not delete SQLite databases or WAL files while the application is running. Local data, media, logs, and secrets must not be committed to Git.
+
+## Feedback and Contacts
+
+Found a bug or have an idea? Open an issue in the repository or contact the project author:
+
+- **Telegram bot:** [@NEUR0VIA_bot](https://t.me/NEUR0VIA_bot) тАФ currently available in limited introductory mode, subject to daily API quotas.
+- **Author:** [@ur_rnaster](https://t.me/ur_rnaster)
+- **YouTube:** [@whtfly](https://www.youtube.com/@whtfly)
+- **TikTok:** [@whtflyx](https://www.tiktok.com/@whtflyx)
+
+---
+
+[╨а╤Г╤Б╤Б╨║╨░╤П ╨▓╨╡╤А╤Б╨╕╤П ╨┤╨╛╨║╤Г╨╝╨╡╨╜╤В╨░╤Ж╨╕╨╕](README.ru.md)

@@ -274,7 +274,7 @@ def test_successful_subscription_resumes_start_handler_once(monkeypatch):
         "reply": False,
     }
     assert bot.edited_message[0] == (
-        "✅ Подписка подтверждена. Neurovia снова доступна."
+        "Подписка подтверждена. Neurovia снова доступна."
     )
 
 
@@ -509,7 +509,7 @@ def test_callback_after_transient_error_restores_join_link(monkeypatch):
     retry_markup = types.InlineKeyboardMarkup()
     retry_markup.add(
         types.InlineKeyboardButton(
-            "🔄 Повторить проверку",
+            "Повторить проверку",
             callback_data="nvsub:check",
         )
     )

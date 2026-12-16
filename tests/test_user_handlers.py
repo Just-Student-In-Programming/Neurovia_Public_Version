@@ -179,7 +179,52 @@ def test_start_uses_recent_status_from_atomic_registration():
     )
     bot.handler_for_command("start")(message)
 
-    assert bot.replies[-1][1] == "Пиши по делу..."
+    assert bot.replies[-1][1] == (
+        "Neurovia уже готов к работе.\n"
+        "Продолжайте диалог или выберите нужную функцию в меню. Чем могу помочь?"
+    )
+
+
+def test_start_new_user_receives_professional_welcome():
+    bot = FakeBot()
+    repository = Mock()
+    repository.register_start.return_value = ("new", {"start_count": 1})
+    register(bot, SimpleNamespace(history=Mock()), user_repository=repository)
+
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=123),
+        from_user=SimpleNamespace(id=123, first_name="Test", last_name=None, username="tester"),
+        message_id=83,
+        date=None,
+        text="/start",
+    )
+    bot.handler_for_command("start")(message)
+
+    assert bot.replies[-1][1] == (
+        "Здравствуйте. Я Neurovia — AI-ассистент для диалога, "
+        "работы с информацией и музыкой.\n\n"
+        "Задайте вопрос или выберите функцию в меню."
+    )
+
+
+def test_help_uses_plain_text_labels_and_documents_commands():
+    bot = FakeBot()
+    register(bot, SimpleNamespace(history=Mock()), user_repository=Mock())
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=123),
+        from_user=SimpleNamespace(id=123),
+        message_id=84,
+        date=None,
+        text="/help",
+    )
+    bot.handler_for_command("help")(message)
+
+    help_text = bot.replies[-1][1]
+    assert "NEUROVIA — ВОЗМОЖНОСТИ" in help_text
+    for command in ("/start", "/help", "/music", "/reset", "/cancel"):
+        assert command in help_text
+    assert not any(0x1F000 <= ord(char) <= 0x1FAFF for char in help_text)
+
 
 def test_bot_removal_from_group_cancels_all_group_music_searches():
     bot = FakeBot()

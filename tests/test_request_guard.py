@@ -765,3 +765,135 @@ def test_persistent_activity_writes_are_serialized_per_user():
     assert calls == [333, 333]
     guard.release(333)
     guard.release(333)
+
+
+def test_allowed_category_warning_exposes_oldest_slot_expiry(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(request_guard_module, "monotonic", lambda: clock[0])
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        warning_thresholds={"text": 2},
+    )
+
+    first = guard.try_acquire(123, category="text")
+    clock[0] = 118.0
+    second = guard.try_acquire(123, category="text")
+
+    assert first.retry_after == 60.0
+    assert second.allowed is True
+    assert second.limit_warning is True
+    assert second.retry_after == 42.0
+
+
+def test_total_warning_exposes_oldest_slot_expiry(monkeypatch):
+    monkeypatch.setattr(request_guard_module, "monotonic", lambda: 50.0)
+    guard = RequestGuard(min_interval_seconds=0, total_requests_per_minute=10)
+
+    decisions = [guard.try_acquire_total(123) for _ in range(8)]
+
+    assert decisions[-1].limit_warning is True
+    assert decisions[-1].retry_after == 60.0
+
+
+def test_limit_warning_callback_supports_five_and_six_arguments_without_retrying_type_error(
+    monkeypatch,
+):
+    monkeypatch.setattr(request_guard_module, "monotonic", lambda: 10.0)
+    six_argument_calls = []
+    five_argument_calls = []
+
+    def six_argument_callback(user_id, category, count, limit, chat_id, retry_after):
+        six_argument_calls.append((user_id, category, count, limit, chat_id, retry_after))
+
+    def five_argument_callback(user_id, category, count, limit, chat_id):
+        five_argument_calls.append((user_id, category, count, limit, chat_id))
+
+    RequestGuard(
+        min_interval_seconds=0,
+        warning_thresholds={"text": 1},
+        on_limit_warning=six_argument_callback,
+    ).try_acquire(123, category="text", chat_id=456)
+    RequestGuard(
+        min_interval_seconds=0,
+        warning_thresholds={"text": 1},
+        on_limit_warning=five_argument_callback,
+    ).try_acquire(123, category="text", chat_id=456)
+
+    assert six_argument_calls == [(123, "text", 1, 100, 456, 60.0)]
+    assert five_argument_calls == [(123, "text", 1, 100, 456)]
+
+
+def test_internal_type_error_in_limit_warning_callback_does_not_repeat_callback(
+    monkeypatch,
+):
+    monkeypatch.setattr(request_guard_module, "monotonic", lambda: 10.0)
+    calls = []
+
+    def broken_callback(*_args):
+        calls.append(True)
+        raise TypeError("callback implementation error")
+
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        warning_thresholds={"text": 1},
+        on_limit_warning=broken_callback,
+    )
+    guard.try_acquire(123, category="text")
+
+    assert calls == [True]
+
+
+def test_reclassified_request_exposes_target_window_retry_after(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(request_guard_module, "monotonic", lambda: clock[0])
+    guard = RequestGuard(min_interval_seconds=0)
+
+    original = guard.try_acquire(123, category="text")
+    clock[0] = 18.0
+    moved = guard.reclassify_request(
+        123,
+        original.request_id,
+        category="voice",
+    )
+
+    assert moved.allowed is True
+    assert moved.retry_after == 42.0
+
+
+def test_persistent_activity_retry_delay_is_preserved_by_guard_and_reclassification():
+    timestamp = "2026-12-14T12:00:00.000000+00:00"
+
+    def record_activity(_user_id, **_kwargs):
+        return {
+            "allowed": True,
+            "warning": False,
+            "count_60s": 1,
+            "retry_after": 60.0,
+            "timestamp": timestamp,
+        }
+
+    def reclassify_activity(_user_id, **_kwargs):
+        return {
+            "allowed": True,
+            "warning": True,
+            "count_60s": 2,
+            "retry_after": 42.0,
+            "timestamp": timestamp,
+        }
+
+    guard = RequestGuard(
+        min_interval_seconds=0,
+        activity_recorder=record_activity,
+        activity_reclassifier=reclassify_activity,
+    )
+    original = guard.try_acquire(123, category="text")
+    moved = guard.reclassify_request(
+        123,
+        original.request_id,
+        category="music",
+    )
+
+    assert original.retry_after == 60.0
+    assert moved.allowed is True
+    assert moved.limit_warning is True
+    assert moved.retry_after == 42.0

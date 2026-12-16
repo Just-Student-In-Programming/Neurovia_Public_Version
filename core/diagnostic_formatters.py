@@ -12,15 +12,15 @@ from core.timezone_config import BOT_TZ
 def latency_indicator(milliseconds: float) -> str:
     """Возвращает единый индикатор состояния по задержке API."""
     if isinstance(milliseconds, bool) or not isinstance(milliseconds, (int, float)):
-        return "⚪"
+        return "UNKNOWN"
     value = float(milliseconds)
     if not math.isfinite(value) or value < 0:
-        return "⚪"
+        return "UNKNOWN"
     if value < 500:
-        return "🟢"
+        return "OK"
     if value <= 1000:
-        return "🟡"
-    return "🔴"
+        return "WARNING"
+    return "CRITICAL"
 
 
 def format_reset_duration(value, observed_at=None, *, now=None) -> str | None:

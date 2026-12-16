@@ -196,15 +196,15 @@ class TerminalConsole:
             ):
                 target = Path(path)
                 available = target.is_dir() and os.access(target, os.R_OK | os.W_OK)
-                lines.append(f"{'🟢' if available else '🔴'} {name}: {'доступен' if available else 'недоступен'}")
+                lines.append(f"{name}: {'доступен' if available else 'недоступен'}")
             return "\\n".join(lines)
         if command == "uptime":
-            return f"🟢 Время работы консоли: {format_uptime(time.monotonic() - self._started)}"
+            return f"Время работы консоли: {format_uptime(time.monotonic() - self._started)}"
         if command == "clear":
             return "__CLEAR__"
         if command in {"exit", "quit"}:
             return "__CLOSE__"
-        return "⚠️ Неизвестная команда. Введи help."
+        return "Неизвестная команда. Введи help."
 
 
 __all__ = ["TerminalConsole"]

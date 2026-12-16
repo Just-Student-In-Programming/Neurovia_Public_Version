@@ -31,9 +31,9 @@ def test_local_timestamp_uses_moscow_label_without_windows_timezone_suffix():
 def test_system_ram_warning_starts_at_88_percent():
     from core.system_monitor import _severity
 
-    assert _severity(87, warning=88, critical=90) == ("🟢", None)
-    assert _severity(88, warning=88, critical=90) == ("🟡", "WARNING")
-    assert _severity(90, warning=88, critical=90) == ("🔴", "CRITICAL")
+    assert _severity(87, warning=88, critical=90) is None
+    assert _severity(88, warning=88, critical=90) == "WARNING"
+    assert _severity(90, warning=88, critical=90) == "CRITICAL"
 
 
 def test_neurovia_process_memory_warning_starts_at_300_mb(monkeypatch):
@@ -59,7 +59,7 @@ def test_neurovia_process_memory_warning_starts_at_300_mb(monkeypatch):
 
     _, process_lines, warnings = monitor.collect_resource_lines([("Neurovia", 1234)])
 
-    assert "🟡 301 МБ" in process_lines[0]
+    assert "301 МБ" in process_lines[0]
     assert any("порог 300 МБ" in warning for warning in warnings)
 
 

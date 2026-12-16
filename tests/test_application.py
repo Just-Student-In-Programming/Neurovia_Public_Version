@@ -558,6 +558,7 @@ class PendingUpdatesBot:
         self.send_effects = iter(send_effects or [])
         self.get_updates_calls = []
         self.sent_messages = []
+        self.sent_message_kwargs = []
         self.delete_webhook_calls = []
 
     def get_updates(self, **kwargs):
@@ -571,8 +572,9 @@ class PendingUpdatesBot:
         self.delete_webhook_calls.append(kwargs)
         return True
 
-    def send_message(self, chat_id, text):
+    def send_message(self, chat_id, text, **kwargs):
         self.sent_messages.append((chat_id, text))
+        self.sent_message_kwargs.append(kwargs)
         try:
             effect = next(self.send_effects)
         except StopIteration:
@@ -713,6 +715,7 @@ def test_pending_activity_report_counts_unique_people_messages_and_callbacks(mon
     monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
     monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
     monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+    monkeypatch.setattr(application_module.config, "ADMIN_IDS", frozenset({30}))
 
     registered_user = SimpleNamespace(
         id=20,
@@ -742,6 +745,12 @@ def test_pending_activity_report_counts_unique_people_messages_and_callbacks(mon
         ),
         SimpleNamespace(
             update_id=4,
+            message=_pending_message(
+                30, 30, date=now - 6, first_name="Admin", username="admin_user"
+            ),
+        ),
+        SimpleNamespace(
+            update_id=5,
             callback_query=SimpleNamespace(
                 id="callback-1",
                 from_user=registered_user,
@@ -777,12 +786,39 @@ def test_pending_activity_report_counts_unique_people_messages_and_callbacks(mon
     assert "Всего взаимодействий: 4" in report
     assert "Сообщений и команд: 3" in report
     assert "Нажатий inline-кнопок: 1" in report
+    assert "Обращений администраторов: 1" in report
     assert "New (@new_person)" in report
+    assert "Admin (@admin_user)" not in report
     assert "Registered (@registered)" in report
     assert "личный чат" in report
     assert "группа" in report
     assert "Новые пользователи:" in report
     assert "Зарегистрированные пользователи:" in report
+
+
+def test_admin_only_pending_activity_is_reported_without_user_classification(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.config, "ADMIN_CHAT_ID", -999)
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset({-999}))
+    monkeypatch.setattr(application_module.config, "ADMIN_IDS", frozenset({30}))
+    bot = PendingUpdatesBot([[
+        SimpleNamespace(
+            update_id=1,
+            message=_pending_message(
+                30, 30, date=now - 1, first_name="Admin", username="admin_user"
+            ),
+        )
+    ]])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    report = next(text for chat_id, text in bot.sent_messages if chat_id == -999)
+    assert "За время простоя обращений от пользователей не было." in report
+    assert "Обращений администраторов: 1" in report
+    assert "Новых (не зарегистрированы)" not in report
+    assert "Admin (@admin_user)" not in report
 
 
 def test_pending_activity_report_limits_user_details_to_one_hundred(monkeypatch):
@@ -897,7 +933,7 @@ def test_zero_activity_report_is_persisted_for_delivery(monkeypatch):
     report_service.enqueue.assert_called_once()
     report_id, chunks = report_service.enqueue.call_args.args
     assert report_id
-    assert any("За время простоя обращений не было." in chunk for chunk in chunks)
+    assert any("За время простоя обращений от пользователей не было." in chunk for chunk in chunks)
 
 
 
@@ -979,3 +1015,38 @@ def test_report_worker_shutdown_failure_keeps_dependent_resources_open(monkeypat
     assert ai.shutdown_calls == 0
     assert groq.close_calls == 0
     assert maintenance_calls == []
+
+
+def test_pending_update_notification_restores_reply_keyboard_only_for_private_chat(monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(application_module.time, "time", lambda: now)
+    monkeypatch.setattr(application_module.time, "sleep", lambda _delay: None)
+    import handlers.keyboards as keyboards_module
+
+    keyboard_calls = []
+    original_keyboard_builder = keyboards_module.build_main_keyboard
+
+    def tracking_keyboard_builder(chat_id):
+        markup = original_keyboard_builder(chat_id)
+        keyboard_calls.append((chat_id, markup))
+        return markup
+
+    monkeypatch.setattr(
+        keyboards_module,
+        "build_main_keyboard",
+        tracking_keyboard_builder,
+    )
+    monkeypatch.setattr(application_module.config, "SILENT_CHAT_IDS", frozenset())
+    bot = PendingUpdatesBot([[
+        SimpleNamespace(update_id=1, message=_pending_message(111, 1, date=now - 1)),
+        SimpleNamespace(update_id=2, message=_pending_message(-100111, 2, date=now - 1)),
+    ]])
+    app = Application(bot, FakeGroq(), FakeService())
+
+    app._flush_pending_updates("neurovia_test_bot")
+
+    assert [chat_id for chat_id, _ in keyboard_calls] == [111, -100111]
+    assert type(keyboard_calls[0][1]).__name__ == "ReplyKeyboardMarkup"
+    assert type(keyboard_calls[1][1]).__name__ == "ReplyKeyboardRemove"
+    assert bot.sent_message_kwargs[0]["reply_markup"] is keyboard_calls[0][1]
+    assert bot.sent_message_kwargs[1]["reply_markup"] is keyboard_calls[1][1]

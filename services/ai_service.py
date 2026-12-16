@@ -112,6 +112,7 @@ class AIService:
         role: str,
         long_term_context: dict | None = None,
         chat_type: str = "private",
+        recent_song: dict | None = None,
     ) -> str:
         role_prompt = ROLE_PROMPTS.get(role, ROLE_PROMPTS["friend"])
         parts = [
@@ -144,6 +145,17 @@ class AIService:
             if len(context_parts) > 2:
                 parts.append("\n".join(context_parts))
 
+        if recent_song:
+            artist = " ".join(str(recent_song.get("artist") or "").split())[:160]
+            title = " ".join(str(recent_song.get("title") or "").split())[:160]
+            if artist and title:
+                parts.append(
+                    "RECENT MUSIC CONTEXT (reference only): "
+                    f"The user recently searched/listened to «{artist} — {title}». "
+                    "Use this only if the question relates to the current track or dialogue context. "
+                    "Do not bring it up unprompted."
+                )
+
         # Avoid sending an instruction about absent examples on every request.
         examples = self._build_examples()
         if examples:
@@ -152,13 +164,13 @@ class AIService:
         # Keep volatile context last so the stable prompt prefix remains reusable.
         current_time = now_local()
         weekdays = (
-            "понедельник",
-            "вторник",
-            "среда",
-            "четверг",
-            "пятница",
-            "суббота",
-            "воскресенье",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
         )
         utc_offset = current_time.strftime("%z")
         utc_offset = (
@@ -178,8 +190,8 @@ class AIService:
             "CURRENT TIME (authoritative runtime context):\n"
             f"{current_time:%Y-%m-%d %H:%M} "
             f"({timezone_label}, {utc_offset}); "
-            f"день недели: {weekdays[current_time.weekday()]}.\n"
-            f"Тип чата: {normalized_chat_type}."
+            f"Day of week: {weekdays[current_time.weekday()]}.\n"
+            f"Chat type: {normalized_chat_type}."
         )
 
         return "\n\n".join(parts)
@@ -361,22 +373,19 @@ class AIService:
             return format_math_response(cleaned)
         return cleaned
 
-    @staticmethod
-    def _is_model_refusal(text: str) -> bool:
-        """Detect common English safety refusals returned instead of an answer."""
-        normalized = re.sub(
-            r"\s+",
-            " ",
-            text.casefold().replace("’", "'").replace("‘", "'"),
-        )
-        refusal_markers = (
-            "i'm sorry, but i can't continue",
-            "i'm sorry, but i cannot",
-            "i cannot fulfill this request",
-            "i can't help with that request",
-            "i cannot help with that request",
-        )
-        return any(marker in normalized for marker in refusal_markers)
+    _REFUSAL_PREFIX_RE = re.compile(
+        r"^(?:i['’]?m sorry,?\s+but\s+i\s+(?:can['’]?t|cannot)|"
+        r"i\s+(?:can['’]?t|cannot)\s+(?:fulfill|comply|assist|help\s+with|share|continue))\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_model_refusal(cls, text: str) -> bool:
+        """Detect short English boilerplate safety refusals returned instead of an answer."""
+        stripped = text.strip()
+        if len(stripped) > 250:
+            return False
+        return bool(cls._REFUSAL_PREFIX_RE.match(stripped))
 
     @classmethod
     def _normalize_history_message(cls, message: dict) -> dict:
@@ -584,7 +593,17 @@ class AIService:
             f"{item['role']}: {self._normalize_history_message(item)['content']}"
             for item in routing_messages[-6:]
         )
-        last_song = self.get_last_song(chat_id, actor_id)
+        is_group_chat = chat_id < 0
+        has_valid_actor = (
+            isinstance(actor_id, int)
+            and not isinstance(actor_id, bool)
+            and actor_id > 0
+        )
+        last_song = (
+            self.get_last_song(chat_id, actor_id)
+            if not is_group_chat or has_valid_actor
+            else None
+        )
 
         stage_started = time.perf_counter()
         if force_role:
@@ -697,7 +716,8 @@ class AIService:
         system_prompt = self._build_system_prompt(
             detected_role,
             long_term_context,
-            chat_type="group" if chat_id < 0 else "private",
+            chat_type="group" if is_group_chat else "private",
+            recent_song=last_song,
         )
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": system_prompt}

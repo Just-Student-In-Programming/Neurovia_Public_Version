@@ -116,24 +116,35 @@ class DailyReportService:
         activity = report["activity"]
         groq = report["groq"]
         moderation = report.get("moderation", {"available": False})
+        admin = report.get("admin", {})
+        has_admin_activity = bool(admin.get("requests", 0) or admin.get("tokens", 0))
         has_moderation_activity = moderation.get("available") and any(
             moderation.get(key, 0)
             for key in ("mutes", "blocks", "spam_rejections")
         )
         if (
             not any(
-                activity[key]
-                for key in ("requests", "unique_users", "new_users")
+                activity.get(key, 0)
+                for key in (
+                    "requests",
+                    "ai_requests",
+                    "success",
+                    "errors",
+                    "delegated",
+                    "unique_users",
+                    "new_users",
+                )
             )
             and not has_moderation_activity
+            and not has_admin_activity
         ):
             return (
-                f"📊 <b>Neurovia · отчёт за {report['date']}</b>\n\n"
+                f"<b>Neurovia · отчёт за {report['date']}</b>\n\n"
                 "За сутки обращений не было.\n"
                 f"Токены Groq: <code>{DailyReportService._format_number(groq['tokens'])}</code>"
             )
         lines = [
-            f"📊 <b>Neurovia · отчёт за {report['date']}</b>",
+            f" <b>Neurovia · отчёт за {report['date']}</b>",
             "",
             "<b>Пользовательская активность</b>",
             f"• Уникальных пользователей: <code>{activity['unique_users']}</code>",
@@ -169,6 +180,16 @@ class DailyReportService:
             )
         if not report["product"]["ai_feature_usage"]:
             lines.append("• Нет данных")
+        lines.extend(["", "<b>Музыкальные и сервисные функции</b>"])
+        for name, values in report["product"].get("feature_usage", {}).items():
+            lines.append(
+                f"• {name}: <code>{values['requests']}</code> запросов, "
+                f"<code>{values['success']}</code> успешных, "
+                f"<code>{values['errors']}</code> ошибок, "
+                f"<code>{values['unique_users']}</code> пользователей"
+            )
+        if not report["product"].get("feature_usage"):
+            lines.append("• Нет данных")
         lines.extend(["", "<b>Модели · токены</b>"])
         lines.extend(
             f"• {name}: <code>{DailyReportService._format_number(tokens)}</code>"
@@ -185,6 +206,14 @@ class DailyReportService:
         )
         if not report["acquisition"]["new_users_by_first_source"]:
             lines.append("• Нет данных")
+        if has_admin_activity:
+            lines.extend([
+                "",
+                "<b>Активность администраторов</b>",
+                f"• Запросов и действий: <code>{admin.get('requests', 0)}</code>",
+                f"• AI-запросов: <code>{admin.get('ai_requests', 0)}</code>",
+                f"• Токенов Groq: <code>{DailyReportService._format_number(admin.get('tokens', 0))}</code>",
+            ])
         lines.extend(["", "<b>Модерация</b>"])
         if moderation["available"]:
             lines.extend([
@@ -199,16 +228,28 @@ class DailyReportService:
             lines.append("• Дневные счётчики недоступны")
         return "\n".join(lines)
 
-    def _send_pair(self, report: dict, path: Path) -> None:
-        message = _send_with_rate_limit_retry(
-            lambda: self.bot.send_message(
-                self.admin_chat_id,
-                self._format_message(report),
-                parse_mode="HTML",
+    def _send_pair(
+        self,
+        report_day: str,
+        report: dict,
+        path: Path,
+    ) -> None:
+        if not self.store.summary_sent(report_day):
+            message = _send_with_rate_limit_retry(
+                lambda: self.bot.send_message(
+                    self.admin_chat_id,
+                    self._format_message(report),
+                    parse_mode="HTML",
+                )
             )
-        )
-        if message is None or getattr(message, "text", None) == DELIVERY_FALLBACK:
-            raise RuntimeError("Telegram summary message was not delivered")
+            if (
+                message is None
+                or getattr(message, "text", None) == DELIVERY_FALLBACK
+            ):
+                raise RuntimeError("Telegram summary message was not delivered")
+            # Telegram and SQLite cannot share a transaction. Persist the
+            # acknowledged summary before starting the second delivery step.
+            self.store.mark_summary_sent(report_day)
 
         def send_document():
             with path.open("rb") as document:
@@ -236,7 +277,7 @@ class DailyReportService:
                 break
             try:
                 report, path = self.store.load_or_create_report(report_day)
-                self._send_pair(report, path)
+                self._send_pair(report_day, report, path)
             except Exception as exc:
                 logger.warning(
                     "daily_report.delivery_failed | day=%s | error=%s",

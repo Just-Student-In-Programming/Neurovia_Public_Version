@@ -13,6 +13,103 @@ def make_service():
     return AIService(client=None, history_repository=None)
 
 
+def test_recent_song_is_included_in_system_prompt_and_expires(monkeypatch):
+    from types import SimpleNamespace
+
+    class History:
+        def get(self, _chat_id):
+            return []
+
+        def add_exchange(self, *_args, **_kwargs):
+            return None
+
+    service = AIService(client=object(), history_repository=History())
+    service.history_compactor.get_context = lambda *_args: None
+    service._schedule_history_compaction = lambda *_args: None
+    completions = []
+
+    def fake_completion(_client, **kwargs):
+        completions.append(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Это трек X."),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+    monkeypatch.setattr("services.ai_service.chat_completion", fake_completion)
+    expected_song = {
+        "artist": "Artist",
+        "title": "Track",
+        "url": "https://example.test/track",
+    }
+    service.remember_song(123, expected_song, actor_id=123)
+    assert service.get_last_song(123, 123) == expected_song
+    try:
+        service._generate(
+            "О чём этот трек?",
+            chat_id=123,
+            actor_id=123,
+            force_role="friend",
+        )
+        prompt = completions[-1]["messages"][0]["content"]
+        assert "RECENT MUSIC CONTEXT (reference only)" in prompt
+        assert "Artist — Track" in prompt
+        assert "The user recently searched/listened to" in prompt
+        assert "Use this only if the question relates" in prompt
+
+        now = time.monotonic()
+        saved_key = service._song_key(123, 123)
+        service._last_song_timestamps[saved_key] = now - service._last_song_ttl_seconds - 1
+        assert service.get_last_song(123, 123) is None
+    finally:
+        service.shutdown()
+
+
+def test_recent_song_context_is_isolated_between_group_authors(monkeypatch):
+    from types import SimpleNamespace
+
+    class History:
+        def get(self, _chat_id):
+            return []
+
+        def add_exchange(self, *_args, **_kwargs):
+            return None
+
+    service = AIService(client=object(), history_repository=History())
+    service.history_compactor.get_context = lambda *_args: None
+    service._schedule_history_compaction = lambda *_args: None
+    completions = []
+
+    def fake_completion(_client, **kwargs):
+        completions.append(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Понял."),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+    monkeypatch.setattr("services.ai_service.chat_completion", fake_completion)
+    service.remember_song(-100, {"artist": "Alice", "title": "Private Track"}, actor_id=111)
+    try:
+        service._generate(
+            "Расскажи подробнее",
+            chat_id=-100,
+            actor_id=222,
+            force_role="friend",
+        )
+        prompt = completions[-1]["messages"][0]["content"]
+        assert "RECENT MUSIC CONTEXT" not in prompt
+        assert "Private Track" not in prompt
+    finally:
+        service.shutdown()
+
+
 def test_chat_lock_is_released_and_removed_after_request():
     service = make_service()
     service._generate = lambda **_kwargs: AIResult(action="reply", text="ok")
@@ -869,6 +966,26 @@ def test_voice_safety_refusal_is_localized_and_transcription_remains_searchable(
     assert len(calls) == 1
 
 
+
+def test_model_refusal_detector_matches_short_boilerplate_and_ignores_long_text():
+    assert AIService._is_model_refusal(
+        "I'm sorry, but I can't comply with that."
+    )
+    assert AIService._is_model_refusal(
+        "I'm sorry, but I can't share that."
+    )
+    assert AIService._is_model_refusal(
+        "I cannot fulfill this request."
+    )
+    assert not AIService._is_model_refusal("A" * 251)
+    assert not AIService._is_model_refusal(
+        "I'm sorry, but I can't comply with that. " + ("Additional explanation. " * 20)
+    )
+    assert not AIService._is_model_refusal(
+        "The translated text is: I'm sorry, but I can't comply with that."
+    )
+
+
 def test_text_safety_refusal_is_replaced_with_russian_fallback(monkeypatch):
     from types import SimpleNamespace
 
@@ -914,7 +1031,7 @@ def test_system_prompt_appends_moscow_time_weekday_and_chat_type(monkeypatch):
     prompt = make_service()._build_system_prompt("friend", chat_type="group")
 
     assert "2026-12-13 14:05 (MSK, UTC+03:00)" in prompt
-    assert "день недели: воскресенье." in prompt
-    assert "Тип чата: group." in prompt
+    assert "Day of week: Sunday." in prompt
+    assert "Chat type: group." in prompt
     assert prompt.rfind("CURRENT TIME") > prompt.rfind("ACTIVE ROLE")
-    assert prompt.endswith("Тип чата: group.")
+    assert prompt.endswith("Chat type: group.")

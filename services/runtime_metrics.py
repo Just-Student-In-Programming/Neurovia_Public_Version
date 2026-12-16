@@ -76,11 +76,10 @@ class RuntimeMetrics:
         return user_id in ADMIN_IDS
 
     def record_user_request(self, user_id: int | None = None) -> None:
-        """Count one incoming non-admin user message or inline-button action."""
-        if self._is_admin_user(user_id):
-            return
+        """Count one incoming request, separating administrators from users."""
+        is_admin = self._is_admin_user(user_id)
         normalized_user_id = user_id if self._valid_user_id(user_id) else None
-        self.store.record_user_request(normalized_user_id, self._now())
+        self.store.record_user_request(normalized_user_id, self._now(), is_admin=is_admin)
 
     def record_request(
         self,
@@ -89,9 +88,8 @@ class RuntimeMetrics:
         *,
         feature: str | None = None,
     ) -> None:
-        """Record the outcome of an already-counted non-admin request."""
-        if self._is_admin_user(user_id):
-            return
+        """Record the outcome of an already-counted request."""
+        is_admin = self._is_admin_user(user_id)
         delegated = status == "music_search_started"
         is_error = status not in {"success", "music_search_started"}
         normalized_user_id = user_id if self._valid_user_id(user_id) else None
@@ -101,6 +99,7 @@ class RuntimeMetrics:
             user_id=normalized_user_id,
             now=self._now(),
             feature=feature,
+            is_admin=is_admin,
         )
 
     def record_feature_event(
@@ -111,8 +110,7 @@ class RuntimeMetrics:
         user_id: int | None = None,
     ) -> None:
         """Record a non-AI product feature outcome for daily reporting."""
-        if self._is_admin_user(user_id):
-            return
+        is_admin = self._is_admin_user(user_id)
         normalized_user_id = (
             user_id if self._valid_user_id(user_id) else None
         )
@@ -121,10 +119,11 @@ class RuntimeMetrics:
             is_error=is_error,
             user_id=normalized_user_id,
             now=self._now(),
+            is_admin=is_admin,
         )
 
     def record_usage(self, model: str | None, usage: Any, user_id: int | None = None, usage_type: str = "unknown") -> None:
-        """Persist aggregate token usage while excluding admin requests from user statistics."""
+        """Persist token usage in separate user and administrator aggregates."""
         if usage is None:
             return
 
@@ -144,10 +143,7 @@ class RuntimeMetrics:
             return
 
         is_admin = self._is_admin_user(user_id)
-        normalized_user_id = (
-            None if is_admin else
-            user_id if self._valid_user_id(user_id) else None
-        )
+        normalized_user_id = user_id if self._valid_user_id(user_id) else None
         self.store.record_usage(
             model=model,
             prompt_tokens=prompt,
@@ -157,6 +153,7 @@ class RuntimeMetrics:
             now=self._now(),
             usage_type=usage_type,
             include_user_stats=not is_admin,
+            is_admin=is_admin,
         )
 
     def record_llm_latency(self, latency_ms: float) -> None:

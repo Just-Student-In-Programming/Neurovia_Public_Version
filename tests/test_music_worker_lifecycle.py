@@ -32,7 +32,7 @@ class FakeBot:
     def send_message(self, chat_id, text, **kwargs):
         self.sent.append((chat_id, text, kwargs))
         message_id = len(self.sent)
-        if text.startswith("🎧 Выбери подходящую песню"):
+        if text.startswith("Выбери подходящую песню"):
             self.result_messages.append((kwargs.get("reply_markup"), message_id))
         return SimpleNamespace(message_id=message_id)
 
@@ -290,7 +290,7 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
     download_data = None
     while time.monotonic() < deadline and download_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("🎧 Выбери подходящую песню"):
+            if message_text.startswith("Выбери подходящую песню"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     download_data = markup.keyboard[0][0].callback_data
@@ -323,6 +323,87 @@ def test_cancelled_download_removes_partial_temporary_files(tmp_path, monkeypatc
         time.sleep(0.01)
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_successful_audio_upload_remembers_track_for_session_owner(tmp_path, monkeypatch):
+    from services.ai_service import AIService
+
+    ai_service = AIService(client=None, history_repository=None)
+
+    class MusicService:
+        def search_candidates(self, candidates, max_results=5, cancel_event=None):
+            song = candidates[0]
+            return [{
+                "title": song["title"],
+                "artist": song["artist"],
+                "url": "https://example.com/context-track",
+                "duration": 60,
+                "source": "Test",
+            }]
+
+        def download(self, url, output_path, cancel_event=None):
+            Path(f"{output_path}.mp3").write_bytes(b"audio")
+            return output_path
+
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    execute_search, _, cancel_search = register_music_handlers(
+        bot=bot,
+        ai_service=ai_service,
+        music_service=MusicService(),
+        lyrics_service=MagicMock(),
+        music_pending={},
+    )
+    execute_search(
+        901,
+        "Context track",
+        actor_id=901,
+        direct_track={"artist": "Context Artist", "title": "Context Track"},
+    )
+
+    deadline = time.monotonic() + 2
+    callback_data = None
+    while time.monotonic() < deadline and callback_data is None:
+        for _chat_id, message_text, kwargs in bot.sent:
+            if message_text.startswith("Выбери подходящую песню"):
+                markup = kwargs.get("reply_markup")
+                if markup and markup.keyboard:
+                    callback_data = markup.keyboard[0][0].callback_data
+                    break
+        time.sleep(0.01)
+    assert callback_data is not None
+
+    download_handler = next(
+        function
+        for options, function in bot.callback_handlers
+        if options.get("func")
+        and options["func"](SimpleNamespace(data=callback_data))
+    )
+    download_handler(SimpleNamespace(
+        id="remember-audio",
+        data=callback_data,
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=901),
+            message_id=bot.result_message_id(),
+        ),
+        from_user=SimpleNamespace(id=901),
+    ))
+
+    try:
+        deadline = time.monotonic() + 2
+        saved_song = None
+        while time.monotonic() < deadline and saved_song is None:
+            saved_song = ai_service.get_last_song(901, 901)
+            if saved_song is None:
+                time.sleep(0.01)
+        assert saved_song == {
+            "artist": "Context Artist",
+            "title": "Context Track",
+            "url": "https://example.com/context-track",
+        }
+    finally:
+        cancel_search(shutdown=True, wait_timeout=2)
+        ai_service.shutdown()
 
 
 def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path, monkeypatch, caplog):
@@ -395,7 +476,7 @@ def test_music_trace_id_is_preserved_across_search_download_and_upload(tmp_path,
     callback_data = None
     while time.monotonic() < deadline and callback_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("🎧 Выбери подходящую песню"):
+            if message_text.startswith("Выбери подходящую песню"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     callback_data = markup.keyboard[0][0].callback_data
@@ -493,7 +574,7 @@ def test_duplicate_download_callbacks_do_not_download_or_send_twice(tmp_path, mo
     callback_data = None
     while time.monotonic() < deadline and callback_data is None:
         for _chat_id, text, kwargs in bot.sent:
-            if text.startswith("🎧 Выбери подходящую песню"):
+            if text.startswith("Выбери подходящую песню"):
                 callback_data = kwargs["reply_markup"].keyboard[0][0].callback_data
                 break
         time.sleep(0.01)
@@ -670,7 +751,7 @@ def test_slow_upload_does_not_block_cancelling_another_users_session(tmp_path, m
         result_messages = [
             kwargs["reply_markup"]
             for _chat_id, text, kwargs in bot.sent
-            if text.startswith("🎧 Выбери подходящую песню") and kwargs.get("reply_markup")
+            if text.startswith("Выбери подходящую песню") and kwargs.get("reply_markup")
         ]
         time.sleep(0.01)
 
@@ -789,7 +870,7 @@ def test_telegram_audio_uploads_are_limited_to_two_concurrent_sessions(tmp_path,
         result_messages = [
             kwargs["reply_markup"]
             for _chat, message_text, kwargs in bot.sent
-            if message_text.startswith("🎧 Выбери подходящую песню") and kwargs.get("reply_markup")
+            if message_text.startswith("Выбери подходящую песню") and kwargs.get("reply_markup")
         ]
         if len(result_messages) == 3:
             break
@@ -918,7 +999,7 @@ def test_ambiguous_telegram_upload_timeout_is_not_retried_automatically(tmp_path
     download_data = None
     while time.monotonic() < deadline and download_data is None:
         for _chat_id, message_text, kwargs in bot.sent:
-            if message_text.startswith("🎧 Выбери подходящую песню"):
+            if message_text.startswith("Выбери подходящую песню"):
                 markup = kwargs.get("reply_markup")
                 if markup and markup.keyboard:
                     download_data = markup.keyboard[0][0].callback_data
@@ -1251,6 +1332,125 @@ def test_music_query_over_500_characters_is_rejected_before_guard_or_provider():
 
 
 
+def test_lyric_fragment_does_not_fall_back_to_unrelated_direct_audio_search():
+    lyrics_service = MagicMock()
+    lyrics_service.search.return_value = {
+        "candidates": [{
+            "artist": "cuteplugg",
+            "title": "Gи4иk",
+            "_match_score": 1.0,
+        }]
+    }
+    music_service = MagicMock()
+    music_service.search_candidates.return_value = []
+    music_service.search.return_value = [{
+        "title": "Mimimamumu мимимамуму",
+        "artist": "1gog",
+        "url": "https://example.com/unrelated-track",
+        "duration": 120,
+        "source": "Test",
+    }]
+    bot, (execute_search, _, cancel_search) = make_handlers(
+        lyrics_service,
+        music_service,
+    )
+
+    try:
+        execute_search(
+            901,
+            "Я трахал суку ей было 40",
+            actor_id=901,
+        )
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(
+            "Не удалось найти трек" in text
+            for _chat_id, text, _kwargs in bot.sent
+        ):
+            time.sleep(0.01)
+
+        music_service.search_candidates.assert_called_once()
+        music_service.search.assert_not_called()
+        assert any(
+            "Не удалось найти трек" in text
+            for _chat_id, text, _kwargs in bot.sent
+        )
+        assert not any(
+            text.startswith("Выбери подходящую песню")
+            for _chat_id, text, _kwargs in bot.sent
+        )
+    finally:
+        cancel_search(shutdown=True, wait_timeout=1)
+
+
+def test_selected_lyrics_candidate_uses_verified_candidate_audio_search():
+    lyrics_service = MagicMock()
+    selected_song = {
+        "artist": "Artist One",
+        "title": "Exact Song",
+        "url": "https://genius.com/example",
+        "_match_score": 0.95,
+    }
+    lyrics_service.search.return_value = {
+        "candidates": [
+            selected_song,
+            {
+                "artist": "Artist Two",
+                "title": "Other Song",
+                "url": "https://genius.com/other",
+                "_match_score": 0.91,
+            },
+        ]
+    }
+    music_service = MagicMock()
+    music_service.search_candidates.return_value = [{
+        "artist": "Artist One",
+        "title": "Exact Song",
+        "url": "https://audio.example/exact-song",
+        "duration": 120,
+        "source": "Test",
+    }]
+    bot, (execute_search, _, cancel_search) = make_handlers(
+        lyrics_service,
+        music_service,
+    )
+
+    try:
+        execute_search(902, "some lyric fragment", actor_id=902)
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(
+            "Выбери нужную песню" in text
+            for _chat_id, text, _kwargs in bot.sent
+        ):
+            time.sleep(0.01)
+
+        callback = next(
+            handler for _options, handler in bot.callback_handlers
+            if handler.__name__ == "handle_song_candidate"
+        )
+        callback(SimpleNamespace(
+            id="callback-1",
+            message=SimpleNamespace(chat=SimpleNamespace(id=902)),
+            from_user=SimpleNamespace(id=902),
+            data="song_1_0",
+        ))
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not music_service.search_candidates.called:
+            time.sleep(0.01)
+
+        assert music_service.search_candidates.called
+        args, kwargs = music_service.search_candidates.call_args
+        assert args[0] == [{
+            "artist": selected_song["artist"],
+            "title": selected_song["title"],
+        }]
+        assert music_service.search.called is False
+    finally:
+        cancel_search(shutdown=True, wait_timeout=1)
+
+
 def test_empty_candidate_audio_search_falls_back_to_original_query():
     lyrics_service = MagicMock()
     lyrics_service.search.return_value = {
@@ -1283,7 +1483,7 @@ def test_empty_candidate_audio_search_falls_back_to_original_query():
 
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and not any(
-            text.startswith("🎧 Выбери подходящую песню")
+            text.startswith("Выбери подходящую песню")
             for _chat_id, text, _kwargs in bot.sent
         ):
             time.sleep(0.01)
@@ -1293,7 +1493,7 @@ def test_empty_candidate_audio_search_falls_back_to_original_query():
             "Exile, STOPBAN & DILBLIN — MiMiMaMaMu"
         )
         assert any(
-            text.startswith("🎧 Выбери подходящую песню")
+            text.startswith("Выбери подходящую песню")
             for _chat_id, text, _kwargs in bot.sent
         )
     finally:

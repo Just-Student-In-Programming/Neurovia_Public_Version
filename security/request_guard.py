@@ -4,6 +4,7 @@
 а ограничения параллельной обработки общие для пользователя.
 """
 
+import inspect
 import logging
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -74,7 +75,7 @@ class RequestGuard:
         on_rejection: Callable[
             [int | None, GuardDecision, int | None], bool | None
         ] | None = None,
-        on_limit_warning: Callable[[int, str, int, int, int | None], None] | None = None,
+        on_limit_warning: Callable[..., None] | None = None,
         activity_recorder: Callable[..., dict] | None = None,
         activity_reclassifier: Callable[..., dict] | None = None,
     ) -> None:
@@ -126,6 +127,20 @@ class RequestGuard:
         self.max_tracked_users = max_tracked_users
         self._on_rejection = on_rejection
         self._on_limit_warning = on_limit_warning
+        self._limit_warning_callback_arity = 5
+        if on_limit_warning is not None:
+            try:
+                callback_parameters = inspect.signature(on_limit_warning).parameters.values()
+                self._limit_warning_callback_arity = sum(
+                    parameter.kind in {
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    }
+                    for parameter in callback_parameters
+                )
+            except (TypeError, ValueError):
+                # Opaque callables retain the legacy five-argument contract.
+                self._limit_warning_callback_arity = 5
         self._activity_recorder = activity_recorder
         self._activity_reclassifier = activity_reclassifier
 
@@ -159,6 +174,11 @@ class RequestGuard:
                 decision.limit_count or 0,
                 decision.limit_value or 0,
                 decision.chat_id,
+                *(
+                    (decision.retry_after,)
+                    if self._limit_warning_callback_arity >= 6
+                    else ()
+                ),
             )
         except Exception:
             logger.exception(
@@ -240,6 +260,7 @@ class RequestGuard:
         limit_warning = False
         limit_count = None
         limit_value = None
+        retry_after = 0.0
         activity_required = (
             count_request
             and user_id not in self._exempt_user_ids
@@ -355,6 +376,9 @@ class RequestGuard:
                             state.requests.setdefault(category, requests).append(
                                 (request_id, now)
                             )
+                            retry_after = max(
+                                0.0, self.window_seconds - (now - requests[0][1])
+                            )
                             state.last_request_at = now
                         if cooldown_seconds is not None:
                             state.category_last_request_at[category] = now
@@ -417,6 +441,7 @@ class RequestGuard:
                         limit_count = activity_result.get("count_60s")
                         limit_value = limit
                         activity_timestamp = activity_result.get("timestamp")
+                        retry_after = float(activity_result.get("retry_after") or 0.0)
 
                 if rejected is None:
                     with self._lock:
@@ -454,6 +479,10 @@ class RequestGuard:
                                 state.requests.setdefault(category, requests).append(
                                     (request_id, now)
                                 )
+                                if activity_result is None and requests:
+                                    retry_after = max(
+                                        0.0, self.window_seconds - (now - requests[0][1])
+                                    )
                                 if isinstance(activity_timestamp, str):
                                     state.activity_timestamps[request_id] = activity_timestamp
                                 state.last_request_at = now
@@ -483,6 +512,7 @@ class RequestGuard:
             limit_warning=limit_warning,
             limit_count=limit_count,
             limit_value=limit_value,
+            retry_after=retry_after,
         )
         if limit_warning and not defer_limit_warning:
             self.notify_limit_warning(user_id, decision)
@@ -508,6 +538,7 @@ class RequestGuard:
         rejected = None
         limit_warning = False
         limit_count = None
+        retry_after = 0.0
         with self._lock:
             self._prune(now)
             state = self._users.get(user_id)
@@ -536,6 +567,9 @@ class RequestGuard:
                     # with the default limit of 10 it is sent on request 8.
                     limit_warning = limit_count == max(1, self.total_requests_per_minute - 2)
                     state.total_requests.append(now)
+                    retry_after = max(
+                        0.0, self.window_seconds - (now - state.total_requests[0])
+                    )
                     state.last_seen_at = now
         if rejected is not None:
             if rejected.reason != "global_rate_limit":
@@ -561,6 +595,7 @@ class RequestGuard:
             limit_warning=limit_warning,
             limit_count=limit_count,
             limit_value=self.total_requests_per_minute,
+            retry_after=retry_after,
         )
         if limit_warning and not defer_limit_warning:
             self.notify_limit_warning(user_id, decision)
@@ -616,7 +651,15 @@ class RequestGuard:
                 if request_entry is None:
                     return GuardDecision(False, "request_lease_not_found")
                 if source_category == category:
-                    return GuardDecision(True, request_id=request_id)
+                    return GuardDecision(
+                        True,
+                        request_id=request_id,
+                        category=category,
+                        chat_id=chat_id,
+                        retry_after=max(
+                            0.0, self.window_seconds - (now - request_entry[1])
+                        ),
+                    )
 
                 limit = self.request_limits.get(category, self.requests_per_minute)
                 activity_timestamp = state.activity_timestamps.get(request_id)
@@ -651,6 +694,7 @@ class RequestGuard:
             limit_warning = False
             limit_count = None
             limit_value = None
+            retry_after = 0.0
             with self._lock:
                 state = self._users.get(user_id)
                 if state is not activity_state:
@@ -704,6 +748,7 @@ class RequestGuard:
                             limit_warning=bool(persistent_result.get("warning")),
                             limit_count=persistent_result.get("count_60s"),
                             limit_value=limit,
+                            retry_after=float(persistent_result.get("retry_after") or 0.0),
                         )
                 else:
                     source_category = next(
@@ -748,6 +793,7 @@ class RequestGuard:
                             limit_warning = bool(persistent_result.get("warning"))
                             limit_count = persistent_result.get("count_60s")
                             limit_value = limit
+                            retry_after = float(persistent_result.get("retry_after") or 0.0)
 
                     target = state.requests.setdefault(category, deque())
                     if (
@@ -771,6 +817,10 @@ class RequestGuard:
                             limit_count = next_count
                         limit_value = limit
                         target.append(request_entry)
+                        if persistent_result is None and target:
+                            retry_after = max(
+                                0.0, self.window_seconds - (now - target[0][1])
+                            )
                         state.last_seen_at = now
 
             if rejected is not None:
@@ -783,6 +833,7 @@ class RequestGuard:
                 limit_warning=limit_warning,
                 limit_count=limit_count,
                 limit_value=limit_value,
+                retry_after=retry_after,
             )
         finally:
             with self._lock:

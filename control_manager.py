@@ -618,8 +618,13 @@ class ControlManager:
             ).snapshot()
             today = snapshot.get("today", {}) if isinstance(snapshot, dict) else {}
             requests = int(today.get("requests", 0) or 0)
+            admin_requests = int(today.get("admin_requests", 0) or 0)
             errors = int(today.get("errors", 0) or 0)
-            activity = f"Обращения: <code>{requests}</code> | Ошибки AI: <code>{errors}</code>"
+            admin_suffix = f" (+{admin_requests} админ)" if admin_requests else ""
+            activity = (
+                f"Обращения: <code>{requests}</code>{admin_suffix} | "
+                f"Ошибки AI: <code>{errors}</code>"
+            )
         except Exception:
             logger.exception("Could not read daily request metrics for status.")
             activity = "Запросы за сегодня: <code>нет данных</code>"

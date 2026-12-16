@@ -131,13 +131,25 @@ class ModerationRepository:
 
     def list_monthly_users(
         self, limit: int = 10, offset: int = 0, days: int = 30,
+        *, exclude_user_ids: set[int] | None = None,
+        only_user_ids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает страницу пользователей с активностью за последние дни."""
-        return self.store.list_monthly_users(limit=limit, offset=offset, days=days)
+        """Возвращает страницу пользователей с опциональной фильтрацией ID."""
+        return self.store.list_monthly_users(
+            limit=limit, offset=offset, days=days,
+            exclude_user_ids=exclude_user_ids,
+            only_user_ids=only_user_ids,
+        )
 
-    def count_monthly_users(self, days: int = 30) -> int:
-        """Возвращает число пользователей с активностью за последние дни."""
-        return self.store.count_monthly_users(days=days)
+    def count_monthly_users(
+        self, days: int = 30, *, exclude_user_ids: set[int] | None = None,
+        only_user_ids: set[int] | None = None,
+    ) -> int:
+        """Возвращает число пользователей с опциональной фильтрацией ID."""
+        return self.store.count_monthly_users(
+            days=days, exclude_user_ids=exclude_user_ids,
+            only_user_ids=only_user_ids,
+        )
 
     def find_user_id_by_username(self, username: str) -> int | None:
         """Ищет пользователя по Telegram username."""

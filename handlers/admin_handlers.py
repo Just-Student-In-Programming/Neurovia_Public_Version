@@ -40,10 +40,10 @@ def _render_diagnostics(bot, groq_client) -> str:
         )
     except Exception as exc:
         logger.warning("Telegram API diagnostics failed: %s", type(exc).__name__)
-        api_lines.append(f"🔴 Telegram API: ошибка (<code>{html.escape(type(exc).__name__)}</code>)")
+        api_lines.append(f"Telegram API: ошибка (<code>{html.escape(type(exc).__name__)}</code>)")
 
     if groq_client is None:
-        api_lines.append("⚪ Groq API: клиент не подключён")
+        api_lines.append("Groq API: клиент не подключён")
     else:
         try:
             started = time.perf_counter()
@@ -61,12 +61,12 @@ def _render_diagnostics(bot, groq_client) -> str:
             logger.warning("Groq API diagnostics failed: %s", type(exc).__name__)
             if getattr(exc, "status_code", None) == 403:
                 api_lines.append(
-                    "🟡 Groq /models недоступен (HTTP 403); "
+                    "Groq /models недоступен (HTTP 403); "
                     "генерация оценивается по фактическим AI-запросам"
                 )
             else:
                 api_lines.append(
-                    f"🔴 Groq API: ошибка (<code>{html.escape(type(exc).__name__)}</code>)"
+                    f"Groq API: ошибка (<code>{html.escape(type(exc).__name__)}</code>)"
                 )
 
     active_model = html.escape(str(config.GROQ_CHAT_MODEL))
@@ -118,7 +118,7 @@ def _render_diagnostics(bot, groq_client) -> str:
         )
 
     return render_diagnostic_report(
-        "🔎 NEUROVIA · API И AI-ДИАГНОСТИКА",
+        "NEUROVIA · API И AI-ДИАГНОСТИКА",
         [
             ("API", api_lines),
             ("ЛИМИТЫ И РАСХОД GROQ", build_ai_diagnostics_lines(snapshot)),
@@ -146,14 +146,14 @@ def register_admin_handlers(
         if platform.system() != "Windows" or terminal_console is None:
             bot.reply_to(message, "Локальная консоль доступна только на компьютере с Windows.")
         elif terminal_console.start_external():
-            bot.reply_to(message, "🖥 Открываю локальную консоль Neurovia на компьютере.")
+            bot.reply_to(message, "Открываю локальную консоль Neurovia на компьютере.")
         elif not terminal_console.is_external_running():
-            bot.reply_to(message, "⚠️ Не удалось открыть локальную консоль. Проверь локальный журнал.")
+            bot.reply_to(message, "Не удалось открыть локальную консоль. Проверь локальный журнал.")
 
     def help_command(message):
         text = render_command_help(
             COMMANDS,
-            title="🛠 <b>NEUROVIA · АДМИНИСТРАТИВНАЯ ПАНЕЛЬ</b>",
+            title="<b>NEUROVIA · АДМИНИСТРАТИВНАЯ ПАНЕЛЬ</b>",
         )
         text += (
             "\n\n<i>В списках доступны карточки, быстрые действия и постраничная навигация.</i>"
@@ -164,13 +164,13 @@ def register_admin_handlers(
     def status_redirect(message):
         bot.reply_to(
             message,
-            "📊 Сводка состояния системы доступна в Control Manager. Используй там команду /status.",
+            "Сводка состояния системы доступна в Control Manager. Используй там команду /status.",
         )
 
     def diagnostics_markup():
         markup = types.InlineKeyboardMarkup()
         markup.add(
-            types.InlineKeyboardButton("🔄 Обновить", callback_data="nvdiag:refresh")
+            types.InlineKeyboardButton("Обновить", callback_data="nvdiag:refresh")
         )
         return markup
 
@@ -184,7 +184,7 @@ def register_admin_handlers(
             )
         except Exception:
             logger.exception("Не удалось сформировать административную диагностику.")
-            bot.reply_to(message, "⚠️ Не удалось выполнить диагностику. Подробности записаны в локальный журнал.")
+            bot.reply_to(message, "Не удалось выполнить диагностику. Подробности записаны в локальный журнал.")
 
     def refresh_diagnostics(call):
         callback_message = getattr(call, "message", None)
@@ -350,7 +350,7 @@ def register_admin_handlers(
             users = moderation_repository.list_recent_users(limit=100)[page * page_size:(page + 1) * page_size]
         markup = types.InlineKeyboardMarkup(row_width=2)
         lines = [
-            "<b>🛡 NEUROVIA · МОДЕРАЦИЯ</b>",
+            "<b>NEUROVIA · МОДЕРАЦИЯ</b>",
             f"<i>Страница {page + 1} из {total_pages}</i>",
             "<i>Активность за последние 24 часа · сначала пользователи с нарушениями</i>",
         ]
@@ -360,9 +360,9 @@ def register_admin_handlers(
             name = " ".join(part for part in (item.get("first_name"), item.get("last_name")) if part) or "Нет ника"
             username = "@" + item["username"] if item.get("username") else "Нет username"
             is_admin = item["user_id"] in config.ADMIN_IDS
-            status = "👑 ADMIN · санкции отключены" if is_admin else (
-                "🔒 заблокирован" if item["is_blocked"] else (
-                    "⏳ временный мут" if item.get("mute_until") else "активен"
+            status = "ADMIN · санкции отключены" if is_admin else (
+                "заблокирован" if item["is_blocked"] else (
+                    "временный мут" if item.get("mute_until") else "активен"
                 )
             )
             lines.append(
@@ -371,20 +371,20 @@ def register_admin_handlers(
                 f"отказов: <b>{item['rejected_24h']}</b> · мутов: <b>{item['mutes_24h']}</b> · {status}"
             )
             markup.add(types.InlineKeyboardButton(
-                f"👤 {name[:28]} · {item['user_id']}",
+                f"{name[:28]} · {item['user_id']}",
                 callback_data=f"nvadmin:user:{item['user_id']}",
             ))
         navigation = []
         if page > 0:
             navigation.append(types.InlineKeyboardButton(
-                "⬅️", callback_data=f"nvadmin:moderation:{page - 1}"
+                "Назад", callback_data=f"nvadmin:moderation:{page - 1}"
             ))
         navigation.append(types.InlineKeyboardButton(
             f"{page + 1} / {total_pages}", callback_data="nvadmin:noop"
         ))
         if page + 1 < total_pages:
             navigation.append(types.InlineKeyboardButton(
-                "➡️", callback_data=f"nvadmin:moderation:{page + 1}"
+                "Вперёд", callback_data=f"nvadmin:moderation:{page + 1}"
             ))
         markup.row(*navigation)
         text = "\n".join(lines)
@@ -397,52 +397,73 @@ def register_admin_handlers(
         else:
             bot.reply_to(command_message, text, parse_mode="HTML", reply_markup=markup)
 
-    def _monthly_users_page(page, *, command_message=None, callback=None):
+    def _monthly_users_page(page, *, command_message=None, callback=None, tab="users"):
         page_size = 10
-        total = moderation_repository.count_monthly_users(days=30)
+        if tab not in {"users", "admins"}:
+            raise ValueError("Unknown monthly users tab")
+        admin_tab = tab == "admins"
+        filters = (
+            {"only_user_ids": set(config.ADMIN_IDS)}
+            if admin_tab else {"exclude_user_ids": set(config.ADMIN_IDS)}
+        )
+        total = moderation_repository.count_monthly_users(days=30, **filters)
         total_pages = max(1, (total + page_size - 1) // page_size)
         page = min(max(0, page), total_pages - 1)
         users = moderation_repository.list_monthly_users(
-            limit=page_size, offset=page * page_size, days=30
+            limit=page_size, offset=page * page_size, days=30, **filters,
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         lines = [
-            "<b>👥 NEUROVIA · ПОЛЬЗОВАТЕЛИ (30 ДНЕЙ)</b>",
-            f"Всего активных: <b>{total}</b>",
+            (
+                "<b> NEUROVIA · АДМИНИСТРАТОРЫ (30 ДНЕЙ)</b>"
+                if admin_tab else
+                "<b> NEUROVIA · ПОЛЬЗОВАТЕЛИ (30 ДНЕЙ)</b>"
+            ),
+            f"Всего {'администраторов' if admin_tab else 'активных'}: <b>{total}</b>",
             f"<i>Страница {page + 1} из {total_pages}</i>",
         ]
         if not users:
-            lines.append("\nЗа последние 30 дней пользователей не обнаружено.")
+            lines.append(
+                "\nАдминистраторы не настроены."
+                if admin_tab else
+                "\nЗа последние 30 дней пользователей не обнаружено."
+            )
         for item in users:
             name = " ".join(
                 part for part in (item.get("first_name"), item.get("last_name")) if part
-            ) or "Нет ника"
+            ) or ("Администратор" if admin_tab else "Нет ника")
             username = "@" + item["username"] if item.get("username") else "Нет username"
-            status = "🔒 заблокирован" if item["is_blocked"] else (
-                "⏳ временный мут" if item.get("mute_until") else "активен"
+            status = "заблокирован" if item["is_blocked"] else (
+                "временный мут" if item.get("mute_until") else "активен"
             )
+            seen = _format_timestamp(item.get("last_seen_at"))
             lines.append(
                 f"\n<b>{html.escape(name)}</b> · {html.escape(username)}\n"
                 f"ID: <code>{item['user_id']}</code> · обращений: "
-                f"<b>{item.get('total_messages', 0)}</b> · {status}"
+                f"<b>{item.get('total_messages', 0)}</b> · {status}\n"
+                f"Последняя активность: <code>{html.escape(seen)}</code>"
             )
             markup.add(types.InlineKeyboardButton(
-                f"👤 {name[:28]} · {item['user_id']}",
+                f"{name[:24]} · {item['user_id']}",
                 callback_data=f"nvadmin:user:{item['user_id']}",
             ))
         navigation = []
         if page > 0:
             navigation.append(types.InlineKeyboardButton(
-                "⬅️", callback_data=f"nvadmin:users:{page - 1}"
+                "Назад", callback_data=f"nvadmin:{tab}:{page - 1}"
             ))
         navigation.append(types.InlineKeyboardButton(
             f"{page + 1} / {total_pages}", callback_data="nvadmin:noop"
         ))
         if page + 1 < total_pages:
             navigation.append(types.InlineKeyboardButton(
-                "➡️", callback_data=f"nvadmin:users:{page + 1}"
+                "Вперёд", callback_data=f"nvadmin:{tab}:{page + 1}"
             ))
         markup.row(*navigation)
+        markup.row(types.InlineKeyboardButton(
+            "Пользователи" if admin_tab else "Админы",
+            callback_data="nvadmin:users:0" if admin_tab else "nvadmin:admins:0",
+        ))
         text = "\n".join(lines)
         if callback is not None:
             bot.edit_message_text(
@@ -511,7 +532,7 @@ def register_admin_handlers(
                 f"\n<b>АДМИНИСТРАТОР</b>: <code>{blocked_by if blocked_by is not None else 'не указан'}</code>"
             )
         text = (
-            "<b>👤 NEUROVIA · КАРТОЧКА</b>\n"
+            "<b>NEUROVIA · КАРТОЧКА</b>\n"
             f"Имя: {html.escape(name)}\nUsername: {html.escape(username)}\n"
             f"Telegram ID: <code>{user_id}</code>\n"
             f"Первый визит: <b>{html.escape(first_seen)}</b>\n"
@@ -532,15 +553,15 @@ def register_admin_handlers(
             # Оставляем только восстановительное действие для старого состояния блокировки;
             # новые блокировки обрабатываются через execute_moderation_action.
             if summary["is_blocked"]:
-                markup.add(types.InlineKeyboardButton("✅ Снять старую блокировку", callback_data=f"nvmod:unblock:{user_id}"))
+                markup.add(types.InlineKeyboardButton("Снять старую блокировку", callback_data=f"nvmod:unblock:{user_id}"))
         else:
             if summary["is_blocked"]:
-                markup.add(types.InlineKeyboardButton("✅ Разблокировать", callback_data=f"nvmod:unblock:{user_id}"))
+                markup.add(types.InlineKeyboardButton("Разблокировать", callback_data=f"nvmod:unblock:{user_id}"))
             else:
-                markup.add(types.InlineKeyboardButton("🚫 Заблокировать", callback_data=f"nvmod:block:{user_id}"))
+                markup.add(types.InlineKeyboardButton("Заблокировать", callback_data=f"nvmod:block:{user_id}"))
             markup.add(
-                types.InlineKeyboardButton("🔓 Снять мут", callback_data=f"nvmod:unmute:{user_id}"),
-                types.InlineKeyboardButton("♻️ Сбросить эскалацию", callback_data=f"nvmod:reset:{user_id}"),
+                types.InlineKeyboardButton("Снять мут", callback_data=f"nvmod:unmute:{user_id}"),
+                types.InlineKeyboardButton("Сбросить эскалацию", callback_data=f"nvmod:reset:{user_id}"),
             )
         return text, markup
 
@@ -569,7 +590,10 @@ def register_admin_handlers(
                 logger.exception("Не удалось открыть карточку пользователя.")
                 bot.reply_to(message, "Не удалось загрузить карточку пользователя.")
             return
-        _monthly_users_page(0, command_message=message)
+        bot.reply_to(
+            message,
+            "Использование: /user [TELEGRAM_ID|@username] (список пользователей: /users)",
+        )
 
     def _blocked_users_page(page, *, command_message=None, callback=None, mode="blacklist"):
         if moderation_repository is None:
@@ -595,29 +619,29 @@ def register_admin_handlers(
             username = "@" + item["username"] if item.get("username") else "Нет username"
             blocked_at = _format_timestamp(item.get("blocked_at"))
             lines.append(
-                f"👤 <b>{html.escape(name)}</b>\n"
+                f"<b>{html.escape(name)}</b>\n"
                 f"   {html.escape(username)}\n"
-                f"   🆔 <code>{item['user_id']}</code>\n"
-                f"   🕒 <i>{html.escape(blocked_at)}</i>"
+                f"    <code>{item['user_id']}</code>\n"
+                f"    <i>{html.escape(blocked_at)}</i>"
             )
             if mode == "blacklist":
                 markup.row(
                     types.InlineKeyboardButton(
-                        "👤 Карточка",
+                        "Карточка",
                         callback_data=f"nvadmin:user:{item['user_id']}",
                     ),
                     types.InlineKeyboardButton(
-                        "🔓 Разблокировать",
+                        "Разблокировать",
                         callback_data=f"nvunblock:select:{item['user_id']}",
                     ),
                 )
             else:
                 button_name = name[:24].rstrip()
                 markup.add(types.InlineKeyboardButton(
-                    f"🔓 Разблокировать · {button_name}",
+                    f"Разблокировать · {button_name}",
                     callback_data=f"nvunblock:select:{item['user_id']}",
                 ))
-        prefix = "🚫 NEUROVIA · ЧЁРНЫЙ СПИСОК" if mode == "blacklist" else "🔓 NEUROVIA · РАЗБЛОКИРОВКА"
+        prefix = "NEUROVIA · ЧЁРНЫЙ СПИСОК" if mode == "blacklist" else "NEUROVIA · РАЗБЛОКИРОВКА"
         text = f"<b>{prefix}</b>\n<i>Страница {page + 1} из {total_pages}</i>\n"
         text += "Заблокированные пользователи:" if users else "Заблокированных пользователей нет."
         if lines:
@@ -625,7 +649,7 @@ def register_admin_handlers(
         navigation = []
         if page > 0:
             navigation.append(types.InlineKeyboardButton(
-                "⬅️",
+                "Назад",
                 callback_data=f"nvadmin:blacklist:{page - 1}" if mode == "blacklist" else f"nvunblock:list:{page - 1}",
             ))
         navigation.append(types.InlineKeyboardButton(
@@ -633,7 +657,7 @@ def register_admin_handlers(
         ))
         if page + 1 < total_pages:
             navigation.append(types.InlineKeyboardButton(
-                "➡️",
+                "Вперёд",
                 callback_data=f"nvadmin:blacklist:{page + 1}" if mode == "blacklist" else f"nvunblock:list:{page + 1}",
             ))
         markup.row(*navigation)
@@ -666,7 +690,7 @@ def register_admin_handlers(
                 except Exception:
                     logger.exception("Не удалось отправить ответ на callback разблокировки.")
             elif message is not None:
-                bot.reply_to(message, "⚠️ Не удалось загрузить список заблокированных. Подробности записаны в журнал.")
+                bot.reply_to(message, "Не удалось загрузить список заблокированных. Подробности записаны в журнал.")
 
     def unblock_selection(call):
         target_user_id = int(str(call.data).split(":")[2])
@@ -685,15 +709,15 @@ def register_admin_handlers(
         name = " ".join(part for part in (summary.get("first_name"), summary.get("last_name")) if part) or "Нет ника"
         username = "@" + summary["username"] if summary.get("username") else "Нет username"
         text = (
-            "<b>⚠️ ПОДТВЕРЖДЕНИЕ РАЗБЛОКИРОВКИ</b>\n\n"
+            "<b> ПОДТВЕРЖДЕНИЕ РАЗБЛОКИРОВКИ</b>\n\n"
             f"Разблокировать пользователя <b>{html.escape(name)}</b> "
             f"({html.escape(username)}, <code>{target_user_id}</code>)?\n\n"
             "Подтверди действие в течение 10 секунд. Кнопки доступны только инициатору."
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
-            types.InlineKeyboardButton("✅ Да, разблокировать", callback_data=f"nvunblock:confirm:{token}"),
-            types.InlineKeyboardButton("❌ Нет, отмена", callback_data=f"nvunblock:cancel:{token}"),
+            types.InlineKeyboardButton("Да, разблокировать", callback_data=f"nvunblock:confirm:{token}"),
+            types.InlineKeyboardButton("Нет, отмена", callback_data=f"nvunblock:cancel:{token}"),
         )
         bot.edit_message_text(
             text, chat_id=call.message.chat.id, message_id=call.message.message_id,
@@ -726,12 +750,12 @@ def register_admin_handlers(
             safe_answer_callback_query(bot, call.id, "Подтвердить действие может только инициатор.", show_alert=True)
             return
         if state == "expired":
-            safe_answer_callback_query(bot, call.id, "⌛ Время подтверждения истекло.", show_alert=True)
+            safe_answer_callback_query(bot, call.id, "Время подтверждения истекло.", show_alert=True)
             unblock_list_page(0, call=call)
             return
         if parts[1] == "cancel":
             bot.edit_message_text(
-                "❌ Разблокировка отменена.",
+                "Разблокировка отменена.",
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
                 reply_markup=types.InlineKeyboardMarkup(),
@@ -781,6 +805,11 @@ def register_admin_handlers(
                 if page < 0:
                     raise ValueError
                 _monthly_users_page(page, callback=call)
+            elif len(parts) == 3 and parts[1] == "admins":
+                page = int(parts[2])
+                if page < 0:
+                    raise ValueError
+                _monthly_users_page(page, callback=call, tab="admins")
             elif parts == ["nvadmin", "noop"]:
                 safe_answer_callback_query(bot, call.id, "Номер текущей страницы.")
                 return

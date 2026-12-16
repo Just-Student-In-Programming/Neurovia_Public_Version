@@ -153,3 +153,17 @@ def test_overall_warning_is_emitted_at_eight_of_ten_messages():
         assert guard.try_acquire_total(123, chat_id=456).allowed
 
     assert warnings == [(123, "overall", 8, 10, 456)]
+
+def test_variadic_limit_warning_callback_keeps_legacy_five_argument_contract():
+    warnings = []
+    guard = RequestGuard(
+        warning_thresholds={"text": 1},
+        min_interval_seconds=0,
+        on_limit_warning=lambda *args: warnings.append(args),
+    )
+
+    decision = guard.try_acquire(123, category="text", chat_id=456)
+
+    assert decision.allowed
+    assert warnings == [(123, "text", 1, 100, 456)]
+

@@ -24,7 +24,7 @@ from services.groq_usage import chat_completion
 
 logger = logging.getLogger(__name__)
 
-LYRIC_CANDIDATE_VERIFY_LIMIT = 5
+LYRIC_CANDIDATE_VERIFY_LIMIT = 8
 LYRIC_SEARCH_CLUE_LIMIT = 2
 LYRICS_SEARCH_TIMEOUT_SECONDS = 30.0
 
@@ -41,10 +41,10 @@ _LYRIC_IGNORED_WORDS = {
 
 
 def _significant_lyric_words(value: str) -> list[str]:
-    """Возвращает нормализованные значимые слова для сопоставления фрагмента текста."""
+    """Возвращает нормализованные значимые слова и числа для сопоставления фрагмента текста."""
     return [
         word for word in _normalise(value).split()
-        if len(word) > 2 and word not in _LYRIC_IGNORED_WORDS
+        if (len(word) > 2 or word.isdigit()) and word not in _LYRIC_IGNORED_WORDS
     ]
 
 
@@ -285,16 +285,11 @@ class LyricsService:
 
             terms = dict(fallback)
             raw_words = raw.split()
-            looks_like_short_title = (
-                len(raw_words) <= 2
-                or (
-                    len(raw_words) == 3
-                    and raw_words[1].casefold() in {"и", "а", "но", "или"}
-                )
-            )
-            if len(raw_words) >= 3 and not looks_like_short_title:
+            if len(raw_words) >= 5:
                 terms["lyric_fragment"] = raw
             elif raw:
+                # Короткие запросы чаще являются названием/исполнителем;
+                # LRCLIB и Genius могут искать исходную строку целиком.
                 terms["track_name"] = raw
             return terms
 
@@ -311,6 +306,17 @@ class LyricsService:
 
         if not self.client:
             return fallback_terms()
+
+        raw_words = raw.split()
+        conversational_markers = re.compile(
+            r"(?i)\b(?:по[её]т|по[её]тся|строчк\w*|текст\w*|"
+            r"(?:найти|найди|ищу|ищем|подскажи|скинь|вспомни)\s+"
+            r"(?:мне\s+)?песн\w*|песн\w*\s+(?:где|со\s+словами))\b"
+        )
+        # Короткие artist/title запросы сразу идут в LRCLIB/Genius.
+        if len(raw_words) < 5 and not conversational_markers.search(raw):
+            return fallback_terms()
+
         if cancel_event is not None and cancel_event.is_set():
             return fallback_terms()
 
@@ -812,8 +818,15 @@ class LyricsService:
                 cancel_event=cancel_event,
             ))
         elif track_name:
+            # Без классификатора несколько слов могут быть названием вместе
+            # с исполнителем. Полнотекстовый q-поиск не теряет эту комбинацию.
+            params = (
+                {"q": track_name}
+                if len(_normalise(track_name).split()) > 1
+                else {"track_name": track_name}
+            )
             add_records(self._lrclib_search(
-                {"track_name": track_name},
+                params,
                 cancel_event=cancel_event,
             ))
         elif artist_name:
@@ -924,12 +937,33 @@ class LyricsService:
                 ).ratio()
                 if artist_name else 1.0
             )
-            if track_name and title_score < 0.72:
+            combined_query = bool(
+                track_name
+                and not artist_name
+                and len(_normalise(track_name).split()) > 1
+            )
+            if track_name and not combined_query and title_score < 0.72:
                 continue
             if artist_name and artist_score < 0.72:
                 continue
 
-            if track_name or artist_name:
+            if combined_query:
+                metadata_score = max(
+                    title_score,
+                    SequenceMatcher(
+                        None,
+                        _normalise(track_name),
+                        _normalise(f"{actual_title} {actual_artist}"),
+                    ).ratio(),
+                    SequenceMatcher(
+                        None,
+                        _normalise(track_name),
+                        _normalise(f"{actual_artist} {actual_title}"),
+                    ).ratio(),
+                )
+                if metadata_score < 0.72:
+                    continue
+            elif track_name or artist_name:
                 score_parts = []
                 if track_name:
                     score_parts.append(title_score)
@@ -1879,10 +1913,12 @@ class LyricsService:
                         candidate["artist"],
                         candidate["title"],
                     )
-            except TimeoutError:
-                logger.debug(
-                    "Genius candidate verification deferred by the provider concurrency limit."
+            except (requests.Timeout, requests.ConnectionError, TimeoutError) as exc:
+                logger.warning(
+                    "Genius candidate verification stopped after a timeout or connection failure (%s).",
+                    type(exc).__name__,
                 )
+                break
             except Exception:
                 logger.warning(
                     "Could not fetch lyrics for Genius candidate (%s — %s).",

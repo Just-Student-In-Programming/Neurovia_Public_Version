@@ -9,11 +9,11 @@ from core.diagnostic_formatters import (
 
 
 def test_latency_indicator_uses_shared_thresholds():
-    assert latency_indicator(499) == "🟢"
-    assert latency_indicator(500) == "🟡"
-    assert latency_indicator(1000) == "🟡"
-    assert latency_indicator(1001) == "🔴"
-    assert latency_indicator(float("nan")) == "⚪"
+    assert latency_indicator(499) == "OK"
+    assert latency_indicator(500) == "WARNING"
+    assert latency_indicator(1000) == "WARNING"
+    assert latency_indicator(1001) == "CRITICAL"
+    assert latency_indicator(float("nan")) == "UNKNOWN"
 
 
 def test_reset_durations_are_normalized():
@@ -84,7 +84,7 @@ def test_ai_diagnostics_explains_admin_token_accounting_scope():
 def test_diagnostic_report_uses_consistent_blockquotes():
     rendered = render_diagnostic_report(
         "TEST REPORT",
-        [("API", ["🟢 Telegram: <code>120 мс</code>"])],
+        [("API", ["OK Telegram: <code>120 мс</code>"])],
         footer="Read only",
     )
     assert rendered.startswith("<b>TEST REPORT</b>")

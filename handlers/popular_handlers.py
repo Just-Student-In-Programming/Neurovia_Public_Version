@@ -273,7 +273,7 @@ def register_popular_handlers(
             if not getattr(decision, "moderation_handled", False):
                 bot.send_message(
                     chat_id,
-                    "⛔ ЛИМИТ ЗАПРОСОВ TOP-10 ИСЧЕРПАН. "
+                    "ЛИМИТ ЗАПРОСОВ TOP-10 ИСЧЕРПАН. "
                     "Повторить попытку можно после окончания 60-секундного периода.",
                 )
             return guard_id, False, None
@@ -289,7 +289,7 @@ def register_popular_handlers(
             selected_generations.pop(scope_key, None)
         bot.send_message(
             chat_id,
-            "🔥 <b>Чей топ треков показать?</b>\n"
+            "<b>Чей топ треков показать?</b>\n"
             "Напиши имя исполнителя или название группы — покажу 10 популярных песен.",
             parse_mode="HTML",
         )
@@ -318,7 +318,7 @@ def register_popular_handlers(
 
         keyboard.row(
             types.InlineKeyboardButton(
-                "🔁 Выбрать другого исполнителя",
+                "Выбрать другого исполнителя",
                 callback_data=f"artist:again:{generation}",
             )
         )
@@ -336,7 +336,7 @@ def register_popular_handlers(
             markup = build_keyboard(scope_key)
             artist_name = html.escape(result.artist)
             text = (
-                f"💥 <b>Топ треков · {artist_name}</b>\n"
+                f"<b>Топ треков · {artist_name}</b>\n"
                 "Жми на нужный трек — подберу аудиоверсию."
             )
 
@@ -392,7 +392,7 @@ def register_popular_handlers(
                 )
                 try:
                     bot.edit_message_text(
-                        "🤷‍♂️ Не нашёл этого артиста или группу.\n"
+                        "Не нашёл этого артиста или группу.\n"
                         "Проверь написание, нет ли опечатки, или попробуй написать имя на другом языке (например, Lil Peep вместо Лил Пип).",
                         chat_id=chat_id,
                         message_id=message_id,
@@ -411,7 +411,7 @@ def register_popular_handlers(
                 )
                 try:
                     bot.edit_message_text(
-                        "⚠️ Не получилось загрузить популярные песни. Попробуй ещё раз немного позже.",
+                        "Не получилось загрузить популярные песни. Попробуй ещё раз немного позже.",
                         chat_id=chat_id,
                         message_id=message_id,
                     )
@@ -429,7 +429,7 @@ def register_popular_handlers(
             if not started:
                 release_guard_once()
                 bot.edit_message_text(
-                    "⏳ Сейчас не получается загрузить хиты. Попробуй ещё раз немного позже.",
+                    "Сейчас не получается загрузить хиты. Попробуй ещё раз немного позже.",
                     chat_id=chat_id,
                     message_id=message_id,
                 )
@@ -529,7 +529,7 @@ def register_popular_handlers(
         try:
             sent = bot.send_message(
                 chat_id,
-                f"⏳ Загружаю хиты исполнителя...\n🎤 {query}",
+                f"Загружаю хиты исполнителя...\n {query}",
             )
         except Exception:
             logger.exception("Не удалось отправить статус поиска Top-10.")

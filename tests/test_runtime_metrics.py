@@ -145,7 +145,10 @@ def test_runtime_metrics_migrates_existing_daily_stats_schema(tmp_path):
                 "PRAGMA table_info(runtime_daily_stats)"
             )
         }
-    assert {"ai_requests", "delegated"}.issubset(columns)
+    assert {
+        "ai_requests", "delegated", "admin_requests", "admin_ai_requests",
+        "admin_tokens", "admin_prompt_tokens", "admin_completion_tokens",
+    }.issubset(columns)
 
 
 def test_log_incoming_records_user_request_once_at_shared_entry_point():
@@ -311,7 +314,8 @@ def test_boolean_user_identity_is_not_recorded_as_telegram_user_one(tmp_path):
 
     snapshot = metrics.snapshot()
     assert "1" not in snapshot["users_month"]
-    assert snapshot["users_month"]["unknown"]["tokens"] == 5
+    assert "unknown" not in snapshot["users_month"]
+    assert snapshot["today"]["tokens"] == 5
 
 
 def test_runtime_metric_calendar_day_uses_configured_timezone(tmp_path, monkeypatch):
@@ -365,3 +369,103 @@ def test_runtime_metrics_records_product_feature_outcomes_separately(tmp_path):
     assert overall == 0
     assert feature == (2, 1, 1)
     assert unique_users == 1
+
+
+
+def test_admin_metrics_are_separated_and_do_not_create_user_rows(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({456}))
+    metrics = RuntimeMetrics(tmp_path / "admin-metrics.sqlite3")
+    metrics.record_user_request(456)
+    metrics.record_request("success", 456, feature="chat")
+    metrics.record_feature_event("music_search", is_error=False, user_id=456)
+    metrics.record_usage(
+        "model-admin",
+        {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+        456,
+        usage_type="text",
+    )
+
+    with sqlite3.connect(metrics.store.database_path) as connection:
+        daily = connection.execute(
+            "SELECT requests, ai_requests, tokens, admin_requests, "
+            "admin_ai_requests, admin_tokens FROM runtime_daily_stats"
+        ).fetchone()
+        users = connection.execute(
+            "SELECT COUNT(*) FROM runtime_user_daily_stats"
+        ).fetchone()[0]
+        features = connection.execute(
+            "SELECT feature, requests, admin_requests FROM runtime_feature_daily_stats "
+            "ORDER BY feature"
+        ).fetchall()
+
+    assert daily == (0, 0, 0, 1, 1, 10)
+    snapshot = metrics.snapshot()
+    assert snapshot["today"]["admin_requests"] == 1
+    assert snapshot["month"]["admin_requests"] == 1
+    assert users == 0
+    assert features == [("chat", 0, 1), ("music_search", 0, 1)]
+
+
+def test_anonymous_metrics_do_not_create_synthetic_user_rows(tmp_path):
+    metrics = RuntimeMetrics(tmp_path / "anonymous-metrics.sqlite3")
+    metrics.record_user_request(None)
+    metrics.record_request("success", None, feature="chat")
+    metrics.record_usage(
+        "model-a",
+        {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        None,
+    )
+
+    with sqlite3.connect(metrics.store.database_path) as connection:
+        daily = connection.execute(
+            "SELECT requests, ai_requests, tokens FROM runtime_daily_stats"
+        ).fetchone()
+        users = connection.execute(
+            "SELECT COUNT(*) FROM runtime_user_daily_stats"
+        ).fetchone()[0]
+        feature_users = connection.execute(
+            "SELECT COUNT(*) FROM runtime_feature_user_daily_stats"
+        ).fetchone()[0]
+
+    assert daily == (1, 1, 6)
+    assert users == 0
+    assert feature_users == 0
+
+
+def test_admin_feature_actions_and_anonymous_group_usage_stay_out_of_user_tables(
+    tmp_path, monkeypatch,
+):
+    import config
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({456}))
+    database = tmp_path / "metrics.sqlite3"
+    metrics = RuntimeMetrics(database)
+    metrics.record_user_request(456)
+    metrics.record_feature_event("lyrics", is_error=False, user_id=456)
+    metrics.record_user_request(None)
+    metrics.record_usage(
+        "model-a",
+        {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        None,
+    )
+
+    with sqlite3.connect(database) as connection:
+        daily = connection.execute(
+            "SELECT requests, admin_requests, tokens, admin_tokens FROM runtime_daily_stats"
+        ).fetchone()
+        user_rows = connection.execute(
+            "SELECT user_id FROM runtime_user_daily_stats"
+        ).fetchall()
+        feature_users = connection.execute(
+            "SELECT user_id FROM runtime_feature_user_daily_stats"
+        ).fetchall()
+        feature = connection.execute(
+            "SELECT requests, admin_requests FROM runtime_feature_daily_stats "
+            "WHERE feature = 'lyrics'"
+        ).fetchone()
+
+    assert daily == (1, 1, 7, 0)
+    assert user_rows == []
+    assert feature_users == []
+    assert feature == (0, 1)

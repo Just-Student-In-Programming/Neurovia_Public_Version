@@ -3,6 +3,7 @@
 import html
 import logging
 import subprocess
+import time
 from pathlib import Path
 
 from groq import Groq
@@ -40,6 +41,31 @@ from storage.user_repository import UserRepository
 
 
 logger = logging.getLogger(__name__)
+
+
+def _cleanup_stale_temp_files(temp_dir: Path, *, max_age_seconds: float = 3600) -> int:
+    """Remove stale voice/download artifacts without failing application startup."""
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    try:
+        entries = list(temp_dir.iterdir())
+    except OSError:
+        logger.warning("Не удалось прочитать временный каталог: %s", temp_dir)
+        return removed
+
+    for path in entries:
+        if not path.name.startswith(("voice_", "dl_")):
+            continue
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            # Antivirus scanners and concurrent file handles can temporarily lock files.
+            logger.debug("Пропущен недоступный временный файл: %s", path)
+    if removed:
+        logger.info("[TEMP][CLEANUP] removed=%s", removed)
+    return removed
 
 
 def _check_program(
@@ -151,6 +177,7 @@ def create_application() -> Application:
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_temp_files(config.TEMP_DIR)
 
     _check_external_programs()
 
@@ -172,7 +199,7 @@ def create_application() -> Application:
         bot.send_message(
             config.ADMIN_CHAT_ID,
             (
-                "⚠️ <b>Исчерпана квота Groq</b>\n"
+                "<b>Исчерпана квота Groq</b>\n"
                 f"Модель: <code>{model}</code>\n"
                 f"Ограничение: <code>{reason}</code> ({period})\n"
                 f"Источник: {source}\n"

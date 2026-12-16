@@ -145,7 +145,7 @@ class SubscriptionHandlers:
         if _is_valid_channel_url(self.service.channel_url):
             markup.add(
                 types.InlineKeyboardButton(
-                    "📢 Подписаться на канал",
+                    "Подписаться на канал",
                     url=self.service.channel_url,
                 )
             )
@@ -156,7 +156,7 @@ class SubscriptionHandlers:
             )
         markup.add(
             types.InlineKeyboardButton(
-                "✅ Проверить подписку",
+                "Проверить подписку",
                 callback_data="nvsub:check",
             )
         )
@@ -165,7 +165,7 @@ class SubscriptionHandlers:
     def _send_prompt(self, chat_id: int) -> None:
         self.bot.send_message(
             chat_id,
-            "🔒 <b>Доступ временно ограничен</b>\n\n"
+            "<b>Доступ временно ограничен</b>\n\n"
             "Чтобы пользоваться Neurovia, подпишись на наш канал, "
             "затем нажми «Проверить подписку».",
             parse_mode="HTML",
@@ -177,13 +177,13 @@ class SubscriptionHandlers:
         markup = types.InlineKeyboardMarkup()
         markup.add(
             types.InlineKeyboardButton(
-                "🔄 Повторить проверку",
+                "Повторить проверку",
                 callback_data="nvsub:check",
             )
         )
         self.bot.send_message(
             chat_id,
-            "⚠️ <b>Не удалось проверить подписку</b>\n\n"
+            "<b>Не удалось проверить подписку</b>\n\n"
             "Telegram временно не отвечает. Доступ пока не изменён. "
             "Попробуй повторить проверку позже.",
             parse_mode="HTML",
@@ -331,7 +331,7 @@ class SubscriptionHandlers:
                 self._mark_prompt_completed(prompt_key)
                 try:
                     self.bot.edit_message_text(
-                        "✅ Подписка подтверждена. Neurovia снова доступна.",
+                        "Подписка подтверждена. Neurovia снова доступна.",
                         chat_id=chat_id,
                         message_id=message_id,
                         reply_markup=types.InlineKeyboardMarkup(),
@@ -362,21 +362,21 @@ class SubscriptionHandlers:
                 self._edit_check_message(
                     chat_id,
                     message_id,
-                    "🔒 Подписка пока не найдена. Подпишись на канал и повтори проверку.",
+                    "Подписка пока не найдена. Подпишись на канал и повтори проверку.",
                     self._build_prompt_markup(),
                 )
             elif result == "checking":
                 self._edit_check_message(
                     chat_id,
                     message_id,
-                    "⏳ Проверка подписки уже выполняется. Подожди немного.",
+                    "Проверка подписки уже выполняется. Подожди немного.",
                     getattr(chat, "reply_markup", None),
                 )
             else:
                 self._edit_check_message(
                     chat_id,
                     message_id,
-                    "⚠️ Telegram временно не отвечает. Доступ не изменён — попробуй позже.",
+                    "Telegram временно не отвечает. Доступ не изменён — попробуй позже.",
                     getattr(chat, "reply_markup", None),
                 )
 

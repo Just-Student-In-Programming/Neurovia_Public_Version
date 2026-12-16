@@ -93,15 +93,107 @@ def make_voice_message():
     )
 
 
-def register(bot, music_service=None, request_guard=None, cancel_music_search=None):
+def register(
+    bot,
+    music_service=None,
+    request_guard=None,
+    cancel_music_search=None,
+    cancel_popular_search=None,
+    ai_service=None,
+):
     media_handlers.register_media_handlers(
         bot=bot,
-        ai_service=MagicMock(),
+        ai_service=ai_service or MagicMock(),
         groq_client=MagicMock(),
         music_service=music_service or MagicMock(),
         request_guard=request_guard,
         cancel_music_search=cancel_music_search,
+        cancel_popular_search=cancel_popular_search,
     )
+
+
+def test_shazam_recognition_remembers_song_for_the_message_author(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    music_service = MagicMock()
+    music_service.recognize.return_value = {
+        "artist": "Shazam Artist",
+        "title": "Recognized Track",
+    }
+    ai_service = MagicMock()
+
+    register(bot, music_service=music_service, ai_service=ai_service)
+    bot.handlers["voice"](make_voice_message())
+
+    ai_service.remember_song.assert_called_once_with(
+        100,
+        {"artist": "Shazam Artist", "title": "Recognized Track"},
+        actor_id=200,
+    )
+    assert bot.replies[-1][1].endswith("Shazam Artist — Recognized Track")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("media_type", ["voice", "photo", "sticker", "video"])
+def test_media_message_cancels_popular_artist_mode(media_type, monkeypatch):
+    bot = FakeBot()
+    cancelled = []
+    cancel_popular_search = MagicMock(
+        side_effect=lambda **kwargs: cancelled.append(kwargs)
+    )
+    monkeypatch.setattr(media_handlers, "_download_file_bytes", lambda *_args, **_kwargs: b"image")
+    monkeypatch.setattr(media_handlers, "_describe_image", lambda *_args, **_kwargs: "описание")
+    monkeypatch.setattr(media_handlers, "process_ai_message", MagicMock())
+    register(bot, cancel_popular_search=cancel_popular_search)
+
+    message = make_voice_message()
+    if media_type == "voice":
+        message.voice.duration = config.MAX_VOICE_DURATION + 1
+    elif media_type == "photo":
+        message.photo = [SimpleNamespace(file_id="photo")]
+    elif media_type == "sticker":
+        message.sticker = SimpleNamespace(
+            file_id="sticker",
+            thumbnail=None,
+            emoji="",
+        )
+    else:
+        message.video = SimpleNamespace(file_id="video")
+
+    bot.handlers[media_type](message)
+
+    assert cancelled == [{"chat_id": 100, "actor_id": 200}]
+
+
+def test_voice_permission_denied_returns_provider_notice_without_traceback(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    class FakePermissionDeniedError(Exception):
+        pass
+
+    monkeypatch.setattr(media_handlers, "PermissionDeniedError", FakePermissionDeniedError)
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    music_service = MagicMock()
+    music_service.recognize.return_value = None
+    monkeypatch.setattr(
+        media_handlers,
+        "audio_transcription",
+        MagicMock(side_effect=FakePermissionDeniedError("provider forbidden")),
+    )
+    register(bot, music_service=music_service)
+
+    bot.handlers["voice"](make_voice_message())
+
+    assert bot.replies[-1][1] == (
+        "Голосовой сервис ИИ временно недоступен со стороны провайдера. "
+        "Попробуй написать текстом."
+    )
+    assert "PROVIDER_FORBIDDEN" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_voice_partial_download_failure_still_removes_temp_file(tmp_path, monkeypatch):
@@ -617,7 +709,7 @@ def test_sticker_uses_its_own_six_per_minute_bucket(monkeypatch):
         sticker=SimpleNamespace(
             file_id="sticker",
             thumbnail=None,
-            emoji="🙂",
+            emoji="",
         ),
     )
 
@@ -628,6 +720,55 @@ def test_sticker_uses_its_own_six_per_minute_bucket(monkeypatch):
     assert process_ai.call_count == 6
     assert bot.sent
     assert "стикеров" in bot.sent[-1][1]
+
+
+@pytest.mark.parametrize(
+    ("recognition_result", "recognition_error", "expected_error"),
+    [
+        (None, None, None),
+        ({"artist": "Artist", "title": "Track"}, None, False),
+        (None, RuntimeError("Shazam unavailable"), True),
+    ],
+)
+def test_voice_music_recognition_metrics_ignore_no_match_but_record_provider_errors(
+    tmp_path, monkeypatch, recognition_result, recognition_error, expected_error
+):
+    monkeypatch.setattr(config, "TEMP_DIR", tmp_path)
+    bot = FakeBot()
+    music_service = MagicMock()
+
+    def recognize(*_args, **_kwargs):
+        if recognition_error is not None:
+            raise recognition_error
+        return recognition_result
+
+    music_service.recognize.side_effect = recognize
+    recorded = []
+    monkeypatch.setattr(
+        media_handlers,
+        "_record_media_feature",
+        lambda feature, *, is_error, user_id: recorded.append(
+            (feature, is_error, user_id)
+        ),
+    )
+    monkeypatch.setattr(
+        media_handlers,
+        "audio_transcription",
+        lambda *_args, **_kwargs: "обычная речь",
+    )
+    media_handlers.register_media_handlers(
+        bot=bot,
+        ai_service=MagicMock(),
+        groq_client=MagicMock(),
+        music_service=music_service,
+    )
+
+    bot.handlers["voice"](make_voice_message())
+
+    if expected_error is None:
+        assert recorded == []
+    else:
+        assert recorded == [("music_recognition", expected_error, 200)]
 
 
 @pytest.mark.parametrize(

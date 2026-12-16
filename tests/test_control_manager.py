@@ -105,7 +105,7 @@ def test_status_command_is_compact_and_reports_health_uptime_resources_and_daily
     }
     metrics = Mock()
     metrics.snapshot.return_value = {
-        "today": {"requests": 5, "errors": 0},
+        "today": {"requests": 5, "admin_requests": 3, "errors": 0},
     }
 
     with patch(
@@ -125,7 +125,7 @@ def test_status_command_is_compact_and_reports_health_uptime_resources_and_daily
     assert "<b>Neurovia:</b> 🟢 Работает" in rendered
     assert "0д 01ч 01м" in rendered
     assert "CPU системы" in rendered and "RAM системы" in rendered and "Диск" in rendered
-    assert "Обращения: <code>5</code> | Ошибки AI: <code>0</code>" in rendered
+    assert "Обращения: <code>5</code> (+3 админ) | Ошибки AI: <code>0</code>" in rendered
     for forbidden in ("PID", "Python", "IPC", "Telegram API", "Groq", "P95", "must not be displayed"):
         assert forbidden not in rendered
 

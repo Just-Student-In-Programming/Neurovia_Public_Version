@@ -146,6 +146,27 @@ def test_group_compaction_uses_shared_scope_and_atomic_memories(monkeypatch):
     assert captured["usage_type"] == "history_compaction"
 
 
+def test_compaction_uses_classifier_model_and_bounded_token_budget(monkeypatch):
+    history = FakeHistory(pending=make_pending())
+    captured = {}
+    payload = {"summary": "Сжатый контекст.", "memories": []}
+
+    def completion(_client, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+    monkeypatch.setattr("services.history_compactor.chat_completion", completion)
+
+    assert HistoryCompactor(object(), history).compact_if_needed(123, 123) is True
+    import config
+
+    assert captured["model"] == config.GROQ_CLASSIFIER_MODEL
+    assert captured["max_completion_tokens"] == 600
+    assert HistoryCompactor.MAX_TRANSCRIPT_CHARS == 8000
+
+
 def test_private_compaction_uses_owner_scope(monkeypatch):
     history = FakeHistory(pending=make_pending())
     payload = {"summary": "Пользователь изучает Python.", "memories": []}

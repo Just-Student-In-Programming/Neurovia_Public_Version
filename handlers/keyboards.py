@@ -3,11 +3,11 @@
 from telebot import types
 
 
-HELP_BUTTON = "✨ Возможности"
-JOKE_BUTTON = "😄 Пошутить"
-MUSIC_BUTTON = "🎧 Найти и скачать песню"
-RESET_HISTORY_BUTTON = "🧹 Очистить историю"
-POPULAR_BUTTON = "🔥 Популярные песни\n     артиста"
+HELP_BUTTON = "Возможности"
+JOKE_BUTTON = "Пошутить"
+MUSIC_BUTTON = "Поиск музыки"
+RESET_HISTORY_BUTTON = "Очистить историю"
+POPULAR_BUTTON = "Топ треков"
 
 SYSTEM_REPLY_BUTTONS = frozenset({
     MUSIC_BUTTON,
@@ -15,7 +15,7 @@ SYSTEM_REPLY_BUTTONS = frozenset({
     HELP_BUTTON,
     JOKE_BUTTON,
     RESET_HISTORY_BUTTON,
-    "Музыка 🎵",
+    "Музыка",
     "Помощь",
     "Расскажи шутку",
     "Сбросить память",

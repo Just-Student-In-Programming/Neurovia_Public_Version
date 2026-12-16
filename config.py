@@ -213,14 +213,14 @@ REQUEST_GUARD_MIN_INTERVAL_SECONDS = _get_nonnegative_float_env("REQUEST_GUARD_M
 
 # Ограничения
 MAX_HISTORY_MESSAGES = 30
-MAX_HISTORY_CONTEXT_MESSAGES = int(os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "10"))
-MAX_HISTORY_CONTEXT_CHARS = int(os.getenv("MAX_HISTORY_CONTEXT_CHARS", "6000"))
+MAX_HISTORY_CONTEXT_MESSAGES = int(os.getenv("MAX_HISTORY_CONTEXT_MESSAGES", "6"))
+MAX_HISTORY_CONTEXT_CHARS = int(os.getenv("MAX_HISTORY_CONTEXT_CHARS", "2400"))
 MAX_VOICE_DURATION = 60
 # Оставляет запас относительно ограничения Telegram Bot API на загрузку 50 MiB.
 MAX_AUDIO_UPLOAD_BYTES = 49 * 1024 * 1024
 # Ограничивает загрузку источника, даже если yt-dlp не может заранее определить размер.
 MAX_AUDIO_SOURCE_BYTES = 150 * 1024 * 1024
-MAX_AI_RESPONSE_TOKENS = int(os.getenv("MAX_AI_RESPONSE_TOKENS", "4000"))
+MAX_AI_RESPONSE_TOKENS = int(os.getenv("MAX_AI_RESPONSE_TOKENS", "1200"))
 GROQ_MIN_COMPLETION_TOKENS = int(
     os.getenv("GROQ_MIN_COMPLETION_TOKENS", "256")
 )

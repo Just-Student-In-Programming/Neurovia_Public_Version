@@ -57,12 +57,12 @@ def _safe_process_metrics(pid: int | None) -> tuple[str, str]:
     return cpu, f"{memory_mb:.0f} МБ" if memory_mb is not None else "н/д"
 
 
-def _severity(value: float, warning: float = 80, critical: float = 90) -> tuple[str, str | None]:
+def _severity(value: float, warning: float = 80, critical: float = 90) -> str | None:
     if value >= critical:
-        return "🔴", "CRITICAL"
+        return "CRITICAL"
     if value >= warning:
-        return "🟡", "WARNING"
-    return "🟢", None
+        return "WARNING"
+    return None
 
 def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[list[str], list[str], list[str]]:
     """Возвращает строки ресурсов системы и процессов, а также предупреждения о порогах."""
@@ -73,21 +73,21 @@ def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[lis
         memory = psutil.virtual_memory()
         disk_root = Path.cwd().anchor or str(Path.cwd())
         disk = psutil.disk_usage(disk_root)
-        cpu_icon, cpu_state = _severity(cpu_percent)
+        cpu_state = _severity(cpu_percent)
         # На рабочей станции Windows с 8 ГБ памяти загрузка 80% возможна в обычном режиме.
         # Критическим остаётся порог 90%, предупреждение начинаем с 88%.
-        ram_icon, ram_state = _severity(memory.percent, warning=88, critical=90)
-        disk_icon, disk_state = _severity(disk.percent)
+        ram_state = _severity(memory.percent, warning=88, critical=90)
+        disk_state = _severity(disk.percent)
         lines.extend([
-            f"{cpu_icon} CPU системы: {cpu_percent:.0f}%",
-            f"{ram_icon} RAM системы: {memory.used / (1024 ** 3):.1f} / {memory.total / (1024 ** 3):.1f} ГБ ({memory.percent:.0f}%)",
-            f"{disk_icon} Диск ({disk_root}): {disk.percent:.0f}% занято",
+            f"CPU системы: {cpu_percent:.0f}%",
+            f"RAM системы: {memory.used / (1024 ** 3):.1f} / {memory.total / (1024 ** 3):.1f} ГБ ({memory.percent:.0f}%)",
+            f"Диск ({disk_root}): {disk.percent:.0f}% занято",
         ])
         for label, state in (("Высокая загрузка CPU", cpu_state), ("Высокое использование RAM", ram_state), ("Мало свободного места на диске", disk_state)):
             if state:
                 warnings.append(f"{state}: {label}")
     except (psutil.Error, OSError):
-        lines.append("⚪ Ресурсы системы: не удалось получить данные")
+        lines.append("Ресурсы системы: не удалось получить данные")
         warnings.append("UNKNOWN: Метрики ресурсов недоступны")
     process_lines: list[str] = []
     for label, pid in processes:
@@ -102,7 +102,6 @@ def collect_resource_lines(processes: list[tuple[str, int | None]]) -> tuple[lis
             and str(label).strip().lower().startswith("neurovia")
             and memory_mb >= NEUROVIA_MEMORY_WARNING_MB
         ):
-            memory_label = f"🟡 {memory_label}"
             warnings.append(
                 f"WARNING: Neurovia использует много памяти ({memory_mb:.0f} МБ; порог 300 МБ)"
             )

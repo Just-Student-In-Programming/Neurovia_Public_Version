@@ -213,6 +213,7 @@ class ModerationCoordinator:
                         self.handle_limit_warning(
                             actor_id, content_type, category_result["count_60s"],
                             category_limit, chat_id,
+                            category_result.get("retry_after"),
                         )
                 if action is not None:
                     action_name, action_limit = action
@@ -224,6 +225,7 @@ class ModerationCoordinator:
                         self._send_action_warning(
                             actor_id, chat_id, action_name,
                             result["count_60s"], action_limit,
+                            result.get("retry_after"),
                         )
             except Exception:
                 # Сбой мониторинга не должен мешать администратору пользоваться ботом.
@@ -459,7 +461,13 @@ class ModerationCoordinator:
             "random_joke": 5,
         }.get(category, 1)
 
-    def _send_action_warning(self, user_id, chat_id, category, count, limit) -> None:
+    def _send_action_warning(
+        self, user_id, chat_id, category, count, limit,
+        retry_after: float | None = None,
+    ) -> None:
+        target_chat_id = chat_id or user_id
+        if target_chat_id in config.SILENT_CHAT_IDS:
+            return
         if not self._claim_warning_slot(user_id, category):
             return
         labels = {
@@ -486,10 +494,15 @@ class ModerationCoordinator:
             "⚠️ ПРЕДУПРЕЖДЕНИЕ О ЛИМИТЕ\n\n"
             f"Вы использовали {count} из {limit} вызовов: {labels.get(category, category)} за минуту.\n"
             f"{next_step}\n\n"
-            "🕒 Период учёта: 60 секунд"
+            + (
+                f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} "
+                "(окно 60 сек.)"
+                if retry_after is not None and retry_after > 0
+                else "🕒 Период учёта: 60 секунд"
+            )
         )
         defer_until_after_handler(
-            lambda: self.bot.send_message(chat_id or user_id, warning)
+            lambda: self.bot.send_message(target_chat_id, warning)
         )
 
     def _admit_action(
@@ -515,7 +528,8 @@ class ModerationCoordinator:
             return False
         if result.get("warning") and not suppress_warning:
             self._send_action_warning(
-                user_id, chat_id, category, result["count_60s"], limit
+                user_id, chat_id, category, result["count_60s"], limit,
+                result.get("retry_after"),
             )
         if not result["allowed"]:
             decision = GuardDecision(False, "action_rate_limit", result.get("retry_after", 60.0), category=category, chat_id=chat_id)
@@ -550,9 +564,18 @@ class ModerationCoordinator:
         return True
 
     def handle_limit_warning(
-        self, user_id: int, category: str, count: int, limit: int, chat_id: int | None
+        self,
+        user_id: int,
+        category: str,
+        count: int,
+        limit: int,
+        chat_id: int | None,
+        retry_after: float | None = None,
     ) -> None:
         """Отправляет не более одного согласованного предупреждения за минуту."""
+        target_chat_id = chat_id or user_id
+        if target_chat_id in config.SILENT_CHAT_IDS:
+            return
         if not self._claim_warning_slot(user_id, category):
             return
 
@@ -589,14 +612,20 @@ class ModerationCoordinator:
                 "Лимит исчерпан. Следующий запрос приведёт к ограничению на 1 минуту; "
                 "повторная попытка во время него усилит ограничение до 5 минут."
             )
+        period_text = (
+            f"🕒 До сброса счётчика: ~{_format_delay(retry_after)} "
+            "(окно 60 сек.)"
+            if retry_after is not None and retry_after > 0
+            else "🕒 Период учёта: 60 секунд"
+        )
         warning = (
             "⚠️ ПРЕДУПРЕЖДЕНИЕ О ЛИМИТЕ\n\n"
             f"{detail}\n"
             f"{next_step}\n\n"
-            "🕒 Период учёта: 60 секунд"
+            f"{period_text}"
         )
         defer_until_after_handler(
-            lambda: self.bot.send_message(chat_id or user_id, warning),
+            lambda: self.bot.send_message(target_chat_id, warning),
             preserve_on_rejection=category == "overall",
         )
 
@@ -736,6 +765,8 @@ class ModerationCoordinator:
             logger.exception("moderation.mute_notice_failed | chat_id=%s", chat_id)
 
     def _send_first_warning(self, chat_id, decision, category: str, *, escalation: bool = False, action_limit: int | None = None) -> None:
+        if chat_id in config.SILENT_CHAT_IDS:
+            return
         reason = getattr(decision, "reason", None)
         retry_after = getattr(decision, "retry_after", 0.0) or 0.0
         if reason == "global_rate_limit":
