@@ -6,20 +6,26 @@ from telebot import types
 HELP_BUTTON = "Возможности"
 JOKE_BUTTON = "Пошутить"
 MUSIC_BUTTON = "Поиск музыки"
+# Keep labels from keyboards already delivered to Telegram clients working
+# until users receive a refreshed reply keyboard.
+MUSIC_BUTTON_ALIASES = frozenset({
+    MUSIC_BUTTON,
+    "Музыка",
+    "Музыка ",
+    "Музыка 🎵",
+})
 RESET_HISTORY_BUTTON = "Очистить историю"
 POPULAR_BUTTON = "Топ треков"
 
 SYSTEM_REPLY_BUTTONS = frozenset({
-    MUSIC_BUTTON,
     POPULAR_BUTTON,
     HELP_BUTTON,
     JOKE_BUTTON,
     RESET_HISTORY_BUTTON,
-    "Музыка",
     "Помощь",
     "Расскажи шутку",
     "Сбросить память",
-})
+}) | MUSIC_BUTTON_ALIASES
 
 
 def build_main_keyboard(chat_id: int | None = None) -> types.ReplyKeyboardMarkup | types.ReplyKeyboardRemove:

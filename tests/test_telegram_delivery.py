@@ -354,3 +354,50 @@ def test_renderer_fallback_bypass_does_not_suppress_non_parse_delivery_fallback(
     assert result._neurovia_delivery_failed is True
     assert bot.calls[-1][1] == DELIVERY_FALLBACK
 
+
+
+
+def test_transport_timeout_is_logged_without_traceback_or_exception_message(caplog):
+    import requests
+
+    class TimeoutBot(FakeBot):
+        def send_message(self, chat_id, text, *args, **kwargs):
+            if not self.calls:
+                self.calls.append((chat_id, text, kwargs))
+                raise requests.exceptions.ReadTimeout(
+                    "HTTPSConnectionPool(host='api.telegram.org'): "
+                    "proxy handshake timed out; sensitive-path-marker"
+                )
+            return super().send_message(chat_id, text, *args, **kwargs)
+
+    bot = TimeoutBot()
+    install_message_safety(bot)
+
+    result = bot.send_message(123, "Ответ")
+
+    assert result._neurovia_delivery_failed is True
+    assert "telegram.delivery.send_failed" in caplog.text
+    assert "error_type=ReadTimeout" in caplog.text
+    assert "error_kind=network_timeout" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "sensitive-path-marker" not in caplog.text
+    assert "File " not in caplog.text
+    assert bot.calls[-1][1] == DELIVERY_FALLBACK
+
+
+def test_failed_fallback_is_logged_without_traceback(caplog):
+    class AlwaysFailBot(FakeBot):
+        def send_message(self, chat_id, text, *args, **kwargs):
+            self.calls.append((chat_id, text, kwargs))
+            raise RuntimeError("private implementation detail")
+
+    bot = AlwaysFailBot()
+    install_message_safety(bot)
+
+    result = bot.send_message(123, "Ответ")
+
+    assert result is None
+    assert "telegram.delivery.send_failed" in caplog.text
+    assert "telegram.delivery.fallback_failed" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "private implementation detail" not in caplog.text

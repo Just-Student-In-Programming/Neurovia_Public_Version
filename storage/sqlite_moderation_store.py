@@ -123,6 +123,12 @@ class SQLiteModerationStore:
             )
             connection.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_moderation_users_username_lower
+                ON moderation_users(LOWER(username))
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS moderation_daily_stats (
                     day TEXT PRIMARY KEY,
                     mutes INTEGER NOT NULL DEFAULT 0 CHECK (mutes >= 0),

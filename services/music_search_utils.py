@@ -292,8 +292,17 @@ def detect_music_variant(text: str) -> str | None:
     normalized = normalize_music_text(text)
     variants = (
         ("slowed reverb", ("slowed reverb", "slowed + reverb")),
-        ("speed up", ("speed up", "sped up", "speedup")),
-        ("slowed", ("slowed", "slow version")),
+        ("speed up", (
+            "speed up", "sped up", "speedup",
+            "ускоренная", "ускоренный", "ускоренное",
+            "ускоренные", "ускоренную", "ускоренной",
+            "ускоренной версии",
+        )),
+        ("slowed", (
+            "slowed", "slow version",
+            "замедленная", "замедленный", "замедленное",
+            "замедленные", "замедленную",
+        )),
         ("nightcore", ("nightcore",)),
     )
     for canonical, phrases in variants:

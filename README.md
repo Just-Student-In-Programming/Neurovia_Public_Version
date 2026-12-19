@@ -1,10 +1,6 @@
 # Neurovia
 
-<p align="center">
-  <img src="assets/neurovia-banner.png" alt="Neurovia AI" width="100%">
-</p>
-
-[English](README.md) ┬╖ [╨а╤Г╤Б╤Б╨║╨╕╨╣](README.ru.md)
+[English](README.md) · [Русский](README.ru.md)
 
 **Neurovia** is a multifunctional Telegram bot for AI conversations, music discovery, multimedia processing, and application management.
 
@@ -13,11 +9,11 @@
 ## Features
 
 - **AI assistant:** conversational AI with history, specialized roles, help with learning and programming, translation, writing, and humor.
-- **Music:** audio search and downloads, song lyrics, track continuation, music recognition, and popular-track discovery for artists.
+- **Music:** audio search and downloads, song lyrics, track continuation, music recognition, and popular-track discovery. YouTube bot-check/sign-in failures suppress YouTube choices for the current search session; a new search restores them. Artist parsing is best-effort, and cookie-based authentication or CAPTCHA bypass is intentionally unsupported.
 - **Multimedia:** photo and sticker analysis, speech recognition for Telegram voice messages.
 - **User tools:** interactive main menu, conversation history cleanup, and cancellation of music operations.
 - **Administration:** user registry, user profiles, moderation, API diagnostics, and access control.
-- **Operations:** request limits, persistent Groq quotas, SQLite caching, metrics, Silent Chat, and a separate Control Manager.
+- **Operations:** request limits, persistent Groq quotas, SQLite caching, daily reports, Silent Chat, and a separate Control Manager.
 
 See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, and limitations.
 
@@ -26,6 +22,7 @@ See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, a
 | Document | Description |
 |---|---|
 | [Feature Catalog](docs/FEATURES.md) | Bot capabilities, user scenarios, commands, and administrative tools |
+| [Music Architecture](docs/MUSIC_ARCHITECTURE.md) | Music search architecture, provider behavior, and known limitations |
 | [Configuration](docs/CONFIGURATION.md) | Environment variables and required/optional settings |
 | [Developer Guide](docs/DEVELOPMENT.md) | Architecture, contribution rules, tests, and engineering conventions |
 | [Control Manager](docs/CONTROL_MANAGER.md) | Remote management of the main process |
@@ -53,7 +50,7 @@ See the [Feature Catalog](docs/FEATURES.md) for supported scenarios, commands, a
 Run these commands from the project root:
 
 ```powershell
-python -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
@@ -87,9 +84,9 @@ ruff check .
 
 ## Data and Logs
 
-- `storage/data/neurovia.sqlite3` тАФ users, conversation history, Groq quotas, moderation, and metrics.
-- `storage/data/music_cache.sqlite3` тАФ music metadata and search results.
-- `logs/` тАФ application and Control Manager logs.
+- `storage/data/neurovia.sqlite3` — users, conversation history, Groq quotas, moderation, and metrics.
+- `storage/data/music_cache.sqlite3` — music metadata and search results.
+- `logs/` — application and Control Manager logs.
 
 Do not delete SQLite databases or WAL files while the application is running. Local data, media, logs, and secrets must not be committed to Git.
 
@@ -97,11 +94,11 @@ Do not delete SQLite databases or WAL files while the application is running. Lo
 
 Found a bug or have an idea? Open an issue in the repository or contact the project author:
 
-- **Telegram bot:** [@NEUR0VIA_bot](https://t.me/NEUR0VIA_bot) тАФ currently available in limited introductory mode, subject to daily API quotas.
+- **Telegram bot:** [@NEUR0VIA_bot](https://t.me/NEUR0VIA_bot) — currently available in limited introductory mode, subject to daily API quotas.
 - **Author:** [@ur_rnaster](https://t.me/ur_rnaster)
 - **YouTube:** [@whtfly](https://www.youtube.com/@whtfly)
 - **TikTok:** [@whtflyx](https://www.tiktok.com/@whtflyx)
 
 ---
 
-[╨а╤Г╤Б╤Б╨║╨░╤П ╨▓╨╡╤А╤Б╨╕╤П ╨┤╨╛╨║╤Г╨╝╨╡╨╜╤В╨░╤Ж╨╕╨╕](README.ru.md)
+[Русская версия документации](README.ru.md)

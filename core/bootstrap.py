@@ -12,7 +12,8 @@ import config
 from core.application import Application
 from core.bot import create_bot
 from core.lifecycle_client import extract_lifecycle_credentials
-from core.maintenance import get_maintenance_state
+from core.maintenance import PeriodicMaintenanceWorker, get_maintenance_state
+from core.task_supervisor import TaskSupervisor
 from core.request_context import (
     set_update_admission_handler,
     set_update_pre_admission_handler,
@@ -217,11 +218,17 @@ def create_application() -> Application:
 
     music_service = None
     ai_service = None
+    task_supervisor = TaskSupervisor()
     try:
         user_repository = UserRepository()
         history_repository = HistoryRepository()
 
-        music_service = MusicService()
+        music_service = MusicService(task_supervisor=task_supervisor)
+        music_cache_maintenance_worker = PeriodicMaintenanceWorker(
+            music_service.maintenance_cache,
+            interval_seconds=15 * 60,
+            name="neurovia-music-cache-maintenance",
+        )
         lyrics_service = LyricsService(
             client=groq_client,
             cache=getattr(music_service, "_music_cache", None),
@@ -229,6 +236,7 @@ def create_application() -> Application:
         ai_service = AIService(
             client=groq_client,
             history_repository=history_repository,
+            task_supervisor=task_supervisor,
         )
 
         moderation_repository = ModerationRepository()
@@ -371,6 +379,8 @@ def create_application() -> Application:
             user_repository=user_repository,
             daily_report_service=daily_report_service,
             pending_activity_report_service=pending_activity_report_service,
+            maintenance_worker=music_cache_maintenance_worker,
+            task_supervisor=task_supervisor,
         )
 
         set_quota_alert_callback(notify_quota_admins)

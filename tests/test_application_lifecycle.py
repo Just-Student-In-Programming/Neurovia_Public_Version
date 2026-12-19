@@ -40,7 +40,11 @@ def test_application_cancels_music_before_shutting_down_services():
         application.start()
 
     assert bot.stopped
-    cancel_music.assert_called_once_with(shutdown=True, wait_timeout=210.0)
+    cancel_music.assert_called_once()
+    shutdown_kwargs = cancel_music.call_args.kwargs
+    assert shutdown_kwargs["shutdown"] is True
+    # The queue receives the remaining shared budget, not a fresh fixed timeout.
+    assert 0.0 < shutdown_kwargs["wait_timeout"] <= 210.0
     assert events == ["cancel_music", "music_shutdown"]
 
 
@@ -220,3 +224,54 @@ def test_application_logs_polling_error_without_traceback(caplog):
     assert "Ошибка Telegram polling: 401 Unauthorized" in caplog.text
     assert "Traceback" not in caplog.text
     assert "File \"" not in caplog.text
+
+
+
+def test_application_stops_periodic_maintenance_before_music_service():
+    events = []
+    bot = FakeBot()
+    music_service = Mock()
+    music_service.shutdown.side_effect = lambda: events.append("music_shutdown")
+    maintenance_worker = Mock()
+    maintenance_worker.start.side_effect = lambda: events.append("maintenance_start")
+    maintenance_worker.stop.side_effect = lambda: events.append("maintenance_stop")
+
+    application = Application(
+        bot=bot,
+        groq_client=Mock(),
+        music_service=music_service,
+        maintenance_worker=maintenance_worker,
+    )
+    application._lifecycle_client.start = lambda **_kwargs: True
+    application._lifecycle_client.stop = lambda: True
+
+    with patch("core.application.configure_bot_commands"):
+        application.start()
+
+    assert events == [
+        "maintenance_start",
+        "maintenance_stop",
+        "music_shutdown",
+    ]
+
+
+def test_application_keeps_music_cache_open_if_maintenance_worker_does_not_stop():
+    bot = FakeBot()
+    music_service = Mock()
+    maintenance_worker = Mock()
+    maintenance_worker.stop.return_value = False
+
+    application = Application(
+        bot=bot,
+        groq_client=Mock(),
+        music_service=music_service,
+        maintenance_worker=maintenance_worker,
+    )
+    application._lifecycle_client.start = lambda **_kwargs: True
+    application._lifecycle_client.stop = lambda: True
+
+    with patch("core.application.configure_bot_commands"):
+        application.start()
+
+    maintenance_worker.stop.assert_called_once_with()
+    music_service.shutdown.assert_not_called()

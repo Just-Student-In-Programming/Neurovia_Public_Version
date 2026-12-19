@@ -8,7 +8,10 @@ from functools import partial
 import requests
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Callable
+
+from services.text_normalization import normalize_text, transliterate_words
 
 
 logger = logging.getLogger("music.artist_popular")
@@ -16,6 +19,7 @@ logger = logging.getLogger("music.artist_popular")
 DEFAULT_CACHE_TTL = 6 * 60 * 60
 MAX_CACHE_ENTRIES = 1000
 TRACK_LIMIT = 10
+ARTIST_CACHE_NAMESPACE = "artist-popular-v2"
 YTMUSIC_REQUEST_TIMEOUT = (3.05, 10.0)
 
 
@@ -85,6 +89,58 @@ class ArtistPopularTracksService:
         return str(item.get("artist") or item.get("title") or "").strip()
 
     @staticmethod
+    def _artist_match_score(expected: str, actual: str) -> float:
+        """Compare artist names across punctuation, case and Cyrillic transliteration."""
+        expected_normalized = normalize_text(expected)
+        actual_normalized = normalize_text(actual)
+        if not expected_normalized or not actual_normalized:
+            return 0.0
+
+        expected_variants = {
+            expected_normalized,
+            transliterate_words(expected_normalized),
+        }
+        actual_variants = {
+            actual_normalized,
+            transliterate_words(actual_normalized),
+        }
+        score = max(
+            SequenceMatcher(None, left, right).ratio()
+            for left in expected_variants
+            for right in actual_variants
+        )
+        for left in expected_variants:
+            left_tokens = set(left.split())
+            if not left_tokens:
+                continue
+            for right in actual_variants:
+                right_tokens = set(right.split())
+                if left_tokens <= right_tokens:
+                    score = max(score, 0.9)
+        return score
+
+    @classmethod
+    def _artist_matches(cls, expected: str, actual: str) -> bool:
+        """Require a strong artist identity match before using catalog data."""
+        return cls._artist_match_score(expected, actual) >= 0.84
+
+    @classmethod
+    def _track_artist_matches(cls, track: dict, expected_artist: str) -> bool:
+        """Accept tracks only when provider artist metadata includes the requested artist."""
+        artists = track.get("artists") or []
+        names = [
+            str(item.get("name") or "").strip()
+            for item in artists
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        if not names and track.get("artist"):
+            names = [str(track["artist"]).strip()]
+        # Missing provider artist metadata is tolerated; an explicit contradiction is not.
+        return not names or any(
+            cls._artist_matches(expected_artist, name) for name in names
+        )
+
+    @staticmethod
     def _track_artist(track: dict, fallback: str) -> str:
         artists = track.get("artists") or []
         names = [
@@ -132,8 +188,16 @@ class ArtistPopularTracksService:
                 )
             else:
                 if isinstance(playlist, dict) and isinstance(playlist.get("tracks"), list):
-                    if playlist["tracks"]:
-                        tracks = playlist["tracks"]
+                    playlist_tracks = playlist["tracks"]
+                    if any(
+                        isinstance(item, dict)
+                        and str(item.get("title") or "").strip()
+                        and ArtistPopularTracksService._track_artist_matches(
+                            item, artist_name
+                        )
+                        for item in playlist_tracks
+                    ):
+                        tracks = playlist_tracks
 
         if not isinstance(tracks, list) or not tracks:
             raise ArtistPopularNotFound(
@@ -148,6 +212,8 @@ class ArtistPopularTracksService:
                 continue
             title = str(item.get("title") or "").strip()
             if not title:
+                continue
+            if not ArtistPopularTracksService._track_artist_matches(item, artist_name):
                 continue
             artist = ArtistPopularTracksService._track_artist(item, artist_name)
             key = (title.casefold(), artist.casefold())
@@ -177,24 +243,39 @@ class ArtistPopularTracksService:
             raise ValueError("Укажи имя исполнителя.")
 
         cache_key = query.casefold().replace("ё", "е")
+        cache_query = f"{ARTIST_CACHE_NAMESPACE} {query}"
         if self._cache is not None and self.cache_ttl > 0:
             cached = self._cache.get_artist_popular(
-                query,
+                cache_query,
                 ttl_seconds=self.cache_ttl,
             )
             if cached is not None:
                 cached_artist = str(cached.get("artist") or query).strip()
+                if not self._artist_matches(query, cached_artist):
+                    logger.warning(
+                        "[MUSIC][ARTIST_POPULAR][CACHE_REJECTED] query_len=%s reason=artist_mismatch",
+                        len(query),
+                    )
+                    clear = getattr(self._cache, "clear_artist_popular", None)
+                    if callable(clear):
+                        clear(cache_query)
+                    cached = None
                 cached_tracks = tuple(
                     PopularArtistTrack(
                         title=str(item["title"]).strip(),
                         artist=str(item.get("artist") or cached_artist).strip(),
                         duration_seconds=self._duration_seconds(item),
                     )
-                    for item in (cached.get("tracks") or [])
+                    for item in ((cached or {}).get("tracks") or [])
                     if isinstance(item, dict)
                     and str(item.get("title") or "").strip()
                 )[:TRACK_LIMIT]
-                if cached_tracks:
+                if cached_tracks and cached is not None:
+                    cached_tracks = tuple(
+                        track for track in cached_tracks
+                        if self._artist_matches(query, track.artist)
+                    )
+                if cached_tracks and cached is not None:
                     logger.info(
                         "[MUSIC][ARTIST_POPULAR][CACHE_HIT] query_len=%s tracks=%s",
                         len(query),
@@ -228,7 +309,7 @@ class ArtistPopularTracksService:
             result = self._fetch_popular_tracks(query)
             if self._cache is not None and self.cache_ttl > 0:
                 self._cache.set_artist_popular(
-                    query,
+                    cache_query,
                     result.artist,
                     [
                         {
@@ -277,9 +358,30 @@ class ArtistPopularTracksService:
                     reason="no_artist_candidates",
                 )
 
-            artist_item = candidates[0]
+            scored_candidates = [
+                (
+                    self._artist_match_score(query, self._artist_name(item)),
+                    item,
+                )
+                for item in candidates
+                if self._artist_name(item)
+            ]
+            if not scored_candidates:
+                raise ArtistPopularNotFound(
+                    f"Не найден исполнитель: {query}",
+                    reason="no_artist_candidates",
+                )
+            best_score, artist_item = max(
+                scored_candidates,
+                key=lambda candidate: candidate[0],
+            )
+            if best_score < 0.84:
+                raise ArtistPopularNotFound(
+                    f"Не удалось подтвердить исполнителя: {query}",
+                    reason="artist_mismatch",
+                )
             artist_id = artist_item["browseId"]
-            artist_name = self._artist_name(artist_item) or query
+            artist_name = self._artist_name(artist_item)
             logger.info(
                 "[MUSIC][ARTIST_POPULAR][ARTIST_SELECTED] query=%r artist=%r",
                 query,
@@ -293,7 +395,13 @@ class ArtistPopularTracksService:
                     reason="empty_api_response",
                 )
 
-            artist_name = str(artist_info.get("name") or artist_name).strip() or query
+            profile_name = str(artist_info.get("name") or artist_name).strip()
+            if not self._artist_matches(query, profile_name):
+                raise ArtistPopularNotFound(
+                    f"YouTube Music вернул профиль другого исполнителя вместо «{query}».",
+                    reason="artist_profile_mismatch",
+                )
+            artist_name = profile_name
 
             tracks = self._extract_tracks(client, artist_info, artist_name)
 

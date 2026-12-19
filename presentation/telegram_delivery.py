@@ -19,6 +19,41 @@ TELEGRAM_CHUNK_DELAY_SECONDS = 0.15
 DELIVERY_FALLBACK = "Не получилось отправить ответ. Попробуй попросить меня повторить."
 
 
+def _delivery_error_kind(exc: BaseException) -> str:
+    """Classify transport failures without exposing exception messages or tracebacks."""
+    pending = [exc]
+    visited: set[int] = set()
+    names = []
+    messages = []
+
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        names.append(type(current).__name__.casefold())
+        messages.append(str(current).casefold())
+        cause = current.__cause__
+        context = current.__context__
+        if cause is not None:
+            pending.append(cause)
+        if context is not None:
+            pending.append(context)
+
+    combined_names = " ".join(names)
+    combined_messages = " ".join(messages)
+    if "timeout" in combined_names or "timed out" in combined_messages:
+        return "network_timeout"
+    if any(
+        marker in combined_names
+        for marker in ("connectionerror", "connectionreset", "proxyerror", "sslerror")
+    ):
+        return "network_connection"
+    if "apihelperexception" in combined_names or "telebot" in combined_names:
+        return "telegram_api"
+    return "delivery_error"
+
+
 def _telegram_retry_after(exc: Exception) -> float | None:
     """Extract Telegram's retry_after value from a 429 API response."""
     if getattr(exc, "error_code", None) != 429:
@@ -89,9 +124,9 @@ def safe_answer_callback_query(
             )
         else:
             logger.warning(
-                "telegram.callback.answer_failed | error=%s",
+                "telegram.callback.answer_failed | error_type=%s | error_kind=%s",
                 type(exc).__name__,
-                exc_info=True,
+                _delivery_error_kind(exc),
             )
         return False
 
@@ -311,15 +346,20 @@ def install_message_safety(bot) -> None:
             except Exception:
                 pass
             return fallback_message
-        except Exception:
-            logger.exception("telegram.delivery.fallback_failed | chat=%s", chat_id)
+        except Exception as exc:
+            logger.error(
+                "telegram.delivery.fallback_failed | chat=%s | error_type=%s | error_kind=%s",
+                chat_id,
+                type(exc).__name__,
+                _delivery_error_kind(exc),
+            )
             return None
 
     def safe_send(chat_id, text, *args, **kwargs):
         skip_fallback = bool(kwargs.pop("_neurovia_skip_fallback", False))
         # A message ID is never a valid destination chat ID. Catch this exact
-        # callback/update mix-up at the delivery boundary and retain the caller
-        # stack so the originating callsite can be corrected as well.
+        # callback/update mix-up at the delivery boundary. Keep the event compact;
+        # full stack output can expose source lines and request-local details.
         current_message_id = message_id_var.get()
         current_chat_id = chat_id_var.get()
         if (
@@ -334,7 +374,6 @@ def install_message_safety(bot) -> None:
                 chat_id,
                 current_message_id,
                 current_chat_id,
-                stack_info=True,
             )
             chat_id = (
                 int(current_chat_id)
@@ -385,10 +424,13 @@ def install_message_safety(bot) -> None:
             )
             if skip_fallback and is_markdown_parse_error:
                 raise
-            logger.exception(
-                "telegram.delivery.send_failed | chat=%s | text_length=%s",
+            logger.error(
+                "telegram.delivery.send_failed | chat=%s | text_length=%s "
+                "| error_type=%s | error_kind=%s",
                 chat_id,
                 len(text),
+                type(exc).__name__,
+                _delivery_error_kind(exc),
             )
             _record_delivery_error(chat_id)
             return deliver_fallback(chat_id)
@@ -431,10 +473,13 @@ def install_message_safety(bot) -> None:
                 )
                 return False
 
-            logger.exception(
-                "telegram.delivery.edit_failed | chat=%s | text_length=%s",
+            logger.error(
+                "telegram.delivery.edit_failed | chat=%s | text_length=%s "
+                "| error_type=%s | error_kind=%s",
                 chat_id,
                 len(text),
+                type(exc).__name__,
+                _delivery_error_kind(exc),
             )
             _record_delivery_error(chat_id)
             fallback_message = deliver_fallback(chat_id)

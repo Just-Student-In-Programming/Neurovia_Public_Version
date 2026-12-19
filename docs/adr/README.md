@@ -10,6 +10,8 @@ ADR фиксируют значимые архитектурные решени�
 | [0002](0002-control-manager-lifecycle-ipc.md) | Независимый Control Manager и аутентифицированный lifecycle IPC | Accepted |
 | [0003](0003-persistent-groq-quota-reservations.md) | Постоянное атомарное резервирование квот Groq | Accepted |
 | [0004](0004-bounded-music-task-queue.md) | Ограниченная очередь музыкальных задач с пользовательской справедливостью | Accepted |
+| [0005](0005-shared-background-task-supervision.md) | Общий lifecycle supervision фоновых Future | Accepted |
+| [0006](0006-modular-music-subsystem.md) | Модульная музыкальная подсистема и изоляция провайдеров | Accepted |
 
 ## Правила ведения ADR
 

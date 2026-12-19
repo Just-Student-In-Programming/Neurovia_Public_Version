@@ -429,6 +429,25 @@ def test_username_lookup_ignores_at_prefix_and_case(tmp_path):
     assert store.find_user_id_by_username("@missing") is None
 
 
+def test_username_lookup_expression_index_is_created_and_used(tmp_path):
+    store = make_store(tmp_path)
+    with store._connection() as connection:
+        indexes = {
+            row["name"]
+            for row in connection.execute("PRAGMA index_list(moderation_users)")
+        }
+        assert "idx_moderation_users_username_lower" in indexes
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT user_id FROM moderation_users "
+            "WHERE username IS NOT NULL AND LOWER(username) = LOWER(?) "
+            "ORDER BY last_activity_at DESC, user_id DESC LIMIT 1",
+            ("testuser",),
+        ).fetchall()
+    assert any(
+        "idx_moderation_users_username_lower" in row["detail"]
+        for row in plan
+    )
+
 
 def test_retention_prunes_old_operational_rows_but_preserves_audit_history(tmp_path):
     store = make_store(tmp_path)

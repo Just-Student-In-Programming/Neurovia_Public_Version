@@ -451,6 +451,37 @@ def test_unblock_list_requires_confirmation_and_only_initiator_can_confirm(monke
     assert "Заблокированных пользователей нет." in bot.edits[-1][0]
 
 
+
+def test_unblock_pending_confirmations_are_bounded(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_CHAT_ID", -5469507329)
+    monkeypatch.setattr(config, "ADMIN_IDS", frozenset({2021352821}))
+
+    class Repository:
+        def list_blocked_users(self, *, limit=10, offset=0):
+            return [{"user_id": 123, "username": None, "first_name": "Blocked", "last_name": None}]
+        def get_user_summary(self, user_id):
+            return {"user_id": user_id, "username": None, "first_name": "Blocked",
+                    "last_name": None, "is_blocked": True}
+
+    bot = FakeBot()
+    register_admin_handlers(bot, moderation_repository=Repository())
+    callback = next(
+        handler for predicate, handler in bot.callback_handlers
+        if predicate(SimpleNamespace(data="nvunblock:select:123"))
+    )
+    actor = SimpleNamespace(id=2021352821)
+    chat = SimpleNamespace(id=-5469507329)
+    for index in range(130):
+        callback(SimpleNamespace(
+            id=f"select-{index}", data="nvunblock:select:123", from_user=actor,
+            message=SimpleNamespace(chat=chat, message_id=100 + index),
+        ))
+    assert any(
+        "Слишком много ожидающих подтверждений" in answer
+        for _callback_id, answer, _kwargs in bot.callback_answers
+    )
+
+
 def test_unblock_confirmation_cancel_does_not_change_block_status(monkeypatch):
     monkeypatch.setattr(config, "ADMIN_CHAT_ID", -5469507329)
     monkeypatch.setattr(config, "ADMIN_IDS", frozenset({2021352821}))

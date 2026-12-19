@@ -9,10 +9,8 @@ import os
 import re
 import threading
 import time
-
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from telebot import types
@@ -26,13 +24,27 @@ from core.request_context import (
     user_id_var,
 )
 from handlers.common import get_message_actor_id, log_incoming, record_user_callback
-from handlers.keyboards import SYSTEM_REPLY_BUTTONS, MUSIC_BUTTON, build_main_keyboard
+from handlers.keyboards import (
+    MUSIC_BUTTON_ALIASES,
+    SYSTEM_REPLY_BUTTONS,
+    build_main_keyboard,
+)
 from presentation import MessageRenderer
 from presentation.telegram_delivery import safe_answer_callback_query
 from prompts.content import MUSIC_PROMPTS
 from services.mode_manager import ModeManager
 from services.runtime_metrics import get_runtime_metrics
 from services.music_task_queue import MusicTaskQueue
+from music.domain.identity import (
+    _genius_lyrics_record_id,
+    _normalise_track_identity,
+)
+from music.presentation.telegram.lyrics_ui import (
+    LyricsUIState,
+    format_lyrics_page,
+    split_lyrics_pages,
+)
+from music.presentation.telegram.session import MusicSearchSession
 from services.music_search_utils import (
     clean_music_clue,
     detect_music_variant,
@@ -48,6 +60,43 @@ from services.music_search_utils import (
 logger = logging.getLogger("music.search")
 mode_logger = logging.getLogger("music.mode")
 user_logger = logging.getLogger("neurovia.user")
+
+
+def _detect_session_music_variant(session, user_text: str) -> str | None:
+    """Accept version refinements only for active audio results, never lyrics mode."""
+    if (
+        session.mode == "lyrics"
+        or session.phase not in {"audio_candidates", "completed"}
+    ):
+        return None
+    return detect_music_variant(user_text)
+
+
+def _should_ignore_long_audio_refinement(session, user_text: str) -> bool:
+    """Keep ordinary long chat messages out of an active audio-candidate session."""
+    return (
+        session.phase == "audio_candidates"
+        and len(user_text.split()) >= 4
+        and not _detect_session_music_variant(session, user_text)
+        and not is_music_refinement(user_text)
+        and not is_artist_hint(user_text)
+    )
+
+
+def _build_music_variant_query(
+    clues: list[str],
+    candidates: list[dict],
+    variant: str,
+) -> str:
+    """Prefer resolved track metadata over a lyric fragment for version searches."""
+    if candidates:
+        candidate = candidates[0]
+        identity = (
+            f"{candidate.get('artist') or ''} "
+            f"{candidate.get('title') or ''}"
+        )
+        return f"{identity} {variant}".strip()
+    return f"{clues[-1]} {variant}".strip() if clues else variant
 
 
 def _query_matches_candidate_identity(query: str, candidate: dict) -> bool:
@@ -76,14 +125,16 @@ def _query_matches_candidate_identity(query: str, candidate: dict) -> bool:
     return overlap >= 0.8
 
 
-def _normalise_track_identity(artist: object, title: object) -> tuple[str, str]:
-    """Build a provider-independent identity for a rejected song."""
+def _is_noisy_lyric_candidate(candidate: dict) -> bool:
+    """Identify a weak lyric verification score that warrants direct audio fallback."""
+    score = candidate.get("_match_score")
+    if score is None:
+        return False
+    try:
+        return float(score) < 0.80
+    except (TypeError, ValueError):
+        return True
 
-    def normalize(value: object) -> str:
-        text = str(value or "").casefold().replace("ё", "е")
-        return " ".join(re.sub(r"[^\w\s]", " ", text).split())
-
-    return normalize(artist), normalize(title)
 
 
 def _is_explicit_music_rejection(value: str) -> bool:
@@ -125,35 +176,48 @@ def _looks_like_non_music_request(value: str) -> bool:
     )
 
 
-@dataclass
-class MusicSearchSession:
-    """Tracks one cancellable music-search flow for a chat."""
 
-    session_id: int
-    cancel_event: threading.Event
-    trace_id: str = "-"
-    clues: list[str] = field(default_factory=list)
-    candidates: list[dict] = field(default_factory=list)
-    audio_results: list[dict] = field(default_factory=list)
-    phase: str = "lyrics_search"
-    last_activity: float = field(default_factory=time.monotonic)
-    started_at: float = field(default_factory=time.perf_counter)
-    status_message_id: int | None = None
-    results_message_id: int | None = None
-    upload_in_progress: bool = False
-    upload_delivery_confirmed: bool = False
-    download_attempts: int = 0
-    search_metric_recorded: bool = False
-    guard_user_id: int | None = None
-    guard_owner: str | None = None
-    owner_id: int | None = None
-    mode: str = "search"
-    lyrics_mode: str = "lyrics"
-    rejected_track_ids: set[str] = field(default_factory=set)
-    rejected_tracks: set[tuple[str, str]] = field(default_factory=set)
-    awaiting_clue_expires_at: float | None = None
-    guard_reserved: bool = False
-    upload_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+def _music_match_marker(track: dict) -> str:
+    """Return an explicit quality marker for every selectable audio result."""
+    identity_status = str(track.get("identity_status") or "").casefold()
+    if identity_status == "alternative":
+        return "?"
+    if identity_status == "uncertain":
+        return "≈"
+    if identity_status == "confirmed":
+        return "✓"
+
+    confidence = track.get("match_confidence")
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        return "✓" if confidence >= 0.8 else "≈" if confidence >= 0.5 else "?"
+
+    normalized = str(confidence or "").casefold()
+    if normalized == "high":
+        return "✓"
+    if normalized == "medium":
+        return "≈"
+    return "?"
+
+
+def _is_youtube_audio_result(track: dict) -> bool:
+    """Identify YouTube candidates by provider label or canonical URL."""
+    source = str(track.get("source") or "").casefold()
+    url = str(track.get("url") or "").casefold()
+    return "youtube" in source or "youtube.com" in url or "youtu.be/" in url
+
+
+def _filter_unavailable_audio_results(
+    session: MusicSearchSession,
+    results: list[dict],
+) -> list[dict]:
+    """Keep disabled providers out of every later result page in this session."""
+    available = list(results)
+    if "youtube" in session.unavailable_sources:
+        available = [
+            track for track in available
+            if not _is_youtube_audio_result(track)
+        ]
+    return available
 
 
 def _build_music_reject_markup(session: MusicSearchSession):
@@ -178,219 +242,7 @@ AWAITING_CLUE_TTL_SECONDS = 3 * 60
 MUSIC_UI_TTL_SECONDS = SESSION_TTL_SECONDS
 MAX_MUSIC_UI_SCREENS = 1000
 ANONYMOUS_SESSION_KEY_OFFSET = 1 << 62
-LYRICS_PAGE_MAX_CHARS = 1100
 LYRICS_INPUT_MAX_CHARS = 20000
-
-
-
-class LyricsUIState:
-    """Bounded, thread-safe in-memory state for paginated lyric messages."""
-
-    def __init__(
-        self,
-        *,
-        max_tracks: int = 128,
-        ttl_seconds: float = 30 * 60,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if max_tracks < 1 or ttl_seconds <= 0:
-            raise ValueError("Lyrics state limits must be positive")
-        self.max_tracks = max_tracks
-        self.ttl_seconds = ttl_seconds
-        self._clock = clock
-        self._lock = threading.RLock()
-        self.pages: OrderedDict[tuple[tuple[int, int], str], list[str]] = OrderedDict()
-        self.access: dict[tuple[tuple[int, int], str], float] = {}
-        self.titles: dict[tuple[tuple[int, int], str], str] = {}
-        self.modes: dict[tuple[tuple[int, int], str], str] = {}
-        self.active_tracks: dict[tuple[int, int], str] = {}
-        self.last_pages: dict[tuple[tuple[int, int], str], int] = {}
-
-    @staticmethod
-    def key(scope_key: tuple[int, int], track_id: str):
-        """Build the cache key for one track within a user/chat scope."""
-        return scope_key, str(track_id)
-
-    def _remove(self, cache_key) -> None:
-        self.pages.pop(cache_key, None)
-        self.access.pop(cache_key, None)
-        self.titles.pop(cache_key, None)
-        self.modes.pop(cache_key, None)
-        self.last_pages.pop(cache_key, None)
-        scope_key, track_id = cache_key
-        if self.active_tracks.get(scope_key) == track_id:
-            self.active_tracks.pop(scope_key, None)
-
-    def prune(self, now: float | None = None) -> None:
-        """Remove expired entries and enforce the configured track limit."""
-        current = self._clock() if now is None else now
-        with self._lock:
-            expired = [
-                cache_key for cache_key, last_access in self.access.items()
-                if current - last_access >= self.ttl_seconds
-            ]
-            for cache_key in expired:
-                self._remove(cache_key)
-            while len(self.pages) > self.max_tracks:
-                self._remove(next(iter(self.pages)))
-
-    def _touch(self, cache_key) -> None:
-        self.pages.move_to_end(cache_key)
-        self.access[cache_key] = self._clock()
-
-    def get_pages(self, scope_key, track_id):
-        """Return cached lyric pages and refresh their access time."""
-        cache_key = self.key(scope_key, track_id)
-        with self._lock:
-            self.prune()
-            pages = self.pages.get(cache_key)
-            if pages is not None:
-                self._touch(cache_key)
-            return pages
-
-    def get_active_track(self, scope_key):
-        """Return the most recently active cached track for a scope."""
-        with self._lock:
-            self.prune()
-            track_id = self.active_tracks.get(scope_key)
-            if track_id is None:
-                return None
-            cache_key = self.key(scope_key, track_id)
-            if cache_key not in self.pages:
-                self.active_tracks.pop(scope_key, None)
-                return None
-            self._touch(cache_key)
-            return track_id
-
-    def get_title(self, scope_key, track_id: str) -> str | None:
-        """Return the cached display title for a track."""
-        cache_key = self.key(scope_key, track_id)
-        with self._lock:
-            self.prune()
-            if cache_key in self.pages:
-                self._touch(cache_key)
-            return self.titles.get(cache_key)
-
-    def get_mode(self, cache_key) -> str | None:
-        """Return the cached lyrics interaction mode."""
-        with self._lock:
-            self.prune()
-            if cache_key in self.pages:
-                self._touch(cache_key)
-            return self.modes.get(cache_key)
-
-    def get_last_page(self, cache_key) -> int:
-        """Return the last displayed page index, defaulting to the first page."""
-        with self._lock:
-            self.prune()
-            return int(self.last_pages.get(cache_key, 0))
-
-    def set_last_page(self, cache_key, page_index: int) -> None:
-        """Store the last displayed page index for a cached track."""
-        with self._lock:
-            self.prune()
-            if cache_key in self.pages:
-                self.last_pages[cache_key] = page_index
-                self._touch(cache_key)
-
-    def store(
-        self,
-        scope_key,
-        track_id: str,
-        pages: list[str],
-        title: str,
-        mode: str,
-        *,
-        last_page: int = 0,
-        make_active: bool = True,
-    ) -> None:
-        """Store lyric pages and their display metadata in the bounded cache."""
-        cache_key = self.key(scope_key, track_id)
-        with self._lock:
-            self.prune()
-            self.pages[cache_key] = pages
-            self._touch(cache_key)
-            self.titles[cache_key] = title
-            self.modes[cache_key] = mode
-            self.last_pages[cache_key] = last_page
-            if make_active:
-                self.active_tracks[scope_key] = str(track_id)
-            self.prune()
-
-def split_lyrics_pages(text: str, max_chars: int = LYRICS_PAGE_MAX_CHARS) -> list[str]:
-    """Split supplied text at paragraph/line/word boundaries."""
-    if not isinstance(text, str) or max_chars <= 0:
-        return []
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized:
-        return []
-    pages: list[str] = []
-    current = ""
-
-    def add_piece(piece: str, separator: str = "\n\n") -> None:
-        nonlocal current
-        piece = piece.strip()
-        if not piece:
-            return
-        candidate = f"{current}{separator}{piece}" if current else piece
-        if len(candidate) <= max_chars:
-            current = candidate
-            return
-        if current:
-            pages.append(current)
-            current = ""
-        if len(piece) <= max_chars:
-            current = piece
-            return
-        sentences = [
-            sentence.strip()
-            for sentence in re.split(r"(?<=[.!?…])\s+", piece)
-            if sentence.strip()
-        ]
-        if len(sentences) > 1 and all(len(sentence) <= max_chars for sentence in sentences):
-            for sentence in sentences:
-                add_piece(sentence, separator=" ")
-            return
-        fragment = ""
-        for word in piece.split():
-            if len(word) > max_chars:
-                if fragment:
-                    pages.append(fragment)
-                    fragment = ""
-                for offset in range(0, len(word), max_chars):
-                    part = word[offset:offset + max_chars]
-                    if len(part) == max_chars:
-                        pages.append(part)
-                    else:
-                        fragment = part
-                continue
-            candidate_word = f"{fragment} {word}" if fragment else word
-            if len(candidate_word) <= max_chars:
-                fragment = candidate_word
-            else:
-                if fragment:
-                    pages.append(fragment)
-                fragment = word
-        current = fragment
-
-    for paragraph in normalized.split("\n\n"):
-        lines = [line.strip() for line in paragraph.splitlines() if line.strip()]
-        if not lines:
-            continue
-        block = "\n".join(lines)
-        if len(block) <= max_chars:
-            add_piece(block)
-        else:
-            for line_index, line in enumerate(lines):
-                add_piece(line, separator="\n" if line_index else "\n\n")
-    if current:
-        pages.append(current)
-    return pages
-
-
-def format_lyrics_page(pages: list[str], page_index: int) -> str:
-    """Render a page with its position in the supplied text."""
-    return f"Текст · Страница {page_index + 1}/{len(pages)}\n\n{pages[page_index]}"
 
 
 
@@ -656,7 +508,7 @@ def register_music_handlers(
         # Telegram hides anonymous administrators' user IDs. Give every
         # anonymous operation its own storage/queue identity instead of
         # sharing one mutable chat-level session.
-        return chat_id, (1 << 62) + session.session_id
+        return chat_id, ANONYMOUS_SESSION_KEY_OFFSET + session.session_id
 
     def current_session(
         chat_id: int,
@@ -739,6 +591,7 @@ def register_music_handlers(
             music_task_queue.cancel_session(session)
             with session.upload_lock:
                 pass
+            delete_session_messages(chat_id, session)
             delete_music_screen(chat_id, actor_id=session.owner_id or 0)
             logger.info(
                 "Музыкальная сессия истекла по бездействию. Чат: %s, поиск: %s.",
@@ -753,6 +606,47 @@ def register_music_handlers(
             session.session_id,
             actor_id=session.owner_id,
         ) is session
+
+    def delete_session_messages(
+        chat_id: int,
+        session: MusicSearchSession,
+    ) -> None:
+        """Delete UI messages published by one invalidated session."""
+        with session.ui_lock:
+            message_ids = set(session.ui_message_ids)
+            if session.results_message_id is not None:
+                message_ids.add(session.results_message_id)
+            if session.status_message_id is not None:
+                message_ids.add(session.status_message_id)
+            session.ui_message_ids.clear()
+            session.results_message_id = None
+            session.status_message_id = None
+            for message_id in message_ids:
+                try:
+                    bot.delete_message(chat_id, message_id)
+                except Exception:
+                    logger.debug(
+                        "Не удалось удалить сообщение предыдущей музыкальной сессии.",
+                        exc_info=True,
+                    )
+
+    def cancel_session_if_current(
+        chat_id: int,
+        session: MusicSearchSession,
+    ) -> bool:
+        """Cancel only the exact session that still owns this user's search slot."""
+        key = session_storage_key(chat_id, session)
+        with sessions_lock:
+            if sessions.get(key) is not session:
+                return False
+            sessions.pop(key, None)
+            session.cancel_event.set()
+            release_unowned_session_guard(session)
+            music_pending.pop(key, None)
+        music_task_queue.cancel_session(session)
+        delete_session_messages(chat_id, session)
+        delete_music_screen(chat_id, actor_id=session.owner_id)
+        return True
 
     def clear_music_modes_for_chat(chat_id: int) -> None:
         """Clear a chat's modes for both ModeManager and legacy dict callers."""
@@ -864,6 +758,7 @@ def register_music_handlers(
             music_task_queue.cancel_session(session)
             # Invalidate immediately. A Telegram upload already in progress
             # cannot be interrupted safely; its worker owns final cleanup.
+            delete_session_messages(_key[0], session)
             release_unowned_session_guard(session)
             affected.append(session)
 
@@ -938,10 +833,13 @@ def register_music_handlers(
             music_task_queue.cancel_session(previous)
             with previous.upload_lock:
                 pass
+            # Wait for any in-flight UI publication, then remove its messages.
+            delete_session_messages(chat_id, previous)
         for expired_key, expired_session in expired_sessions:
             music_task_queue.cancel_session(expired_session)
             with expired_session.upload_lock:
                 pass
+            delete_session_messages(expired_key[0], expired_session)
             delete_music_screen(expired_key[0], actor_id=expired_key[1])
         _prune_music_ui_state(now)
         return session
@@ -1289,84 +1187,141 @@ def register_music_handlers(
             error_type or "-",
         )
 
+    def send_session_message(
+        chat_id: int,
+        session: MusicSearchSession,
+        text: str,
+        *,
+        reply_markup=None,
+        parse_mode: str | None = None,
+        track_results: bool = False,
+        track_status: bool = False,
+    ):
+        """Publish a session message only while that session still owns the UI."""
+        with session.ui_lock:
+            if not is_current(chat_id, session):
+                return None
+            sent_message = bot.send_message(
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                parse_mode=parse_mode,
+            )
+            message_id = getattr(sent_message, "message_id", None)
+            if isinstance(message_id, int):
+                session.ui_message_ids.add(message_id)
+                if track_results:
+                    session.results_message_id = message_id
+                if track_status:
+                    session.status_message_id = message_id
+            return sent_message
+
     def send_audio_results(
         chat_id: int,
         session: MusicSearchSession,
         results: list[dict],
+        *,
+        include_new_search: bool = False,
+        notice: str | None = None,
     ) -> None:
-        if not is_current(chat_id, session):
-            return
+        """Publish one current result page with explicit quality and restart actions."""
+        with session.ui_lock:
+            if not is_current(chat_id, session):
+                return
 
-        previous_message_id = session.results_message_id
-        session.results_message_id = None
-        if previous_message_id is not None:
-            try:
-                bot.delete_message(chat_id, previous_message_id)
-            except Exception:
-                logger.debug(
-                    "Не удалось удалить устаревшее сообщение с вариантами музыки.",
-                    exc_info=True,
+            previous_message_id = session.results_message_id
+            session.results_message_id = None
+            if previous_message_id is not None:
+                session.ui_message_ids.discard(previous_message_id)
+                try:
+                    bot.delete_message(chat_id, previous_message_id)
+                except Exception:
+                    logger.debug(
+                        "Не удалось удалить устаревшее сообщение с вариантами музыки.",
+                        exc_info=True,
+                    )
+
+            results = _filter_unavailable_audio_results(session, results)
+            session.audio_results = list(results)
+            session.phase = "audio_candidates"
+
+            keyboard = types.InlineKeyboardMarkup(row_width=1)
+            for index, track in enumerate(results):
+                duration = int(track.get("duration") or 0)
+                mins, secs = divmod(duration, 60)
+                duration_text = f"{mins}:{secs:02d}" if duration else "?"
+                title = track.get("title") or "Без названия"
+                artist = track.get("artist") or "Неизвестный исполнитель"
+                label = f"{title} — {artist}"
+                if len(label) > 28:
+                    label = label[:25] + "..."
+                confidence_marker = _music_match_marker(track)
+                version_labels = {
+                    "karaoke": "караоке",
+                    "instrumental": "минус",
+                    "cover": "кавер",
+                    "parody": "пародия",
+                    "remix": "ремикс",
+                    "nightcore": "nightcore",
+                    "slowed_reverb": "slowed",
+                    "slowed": "slowed",
+                    "speed_up": "sped up",
+                    "live": "live",
+                    "acoustic": "акустика",
+                    "mashup": "mashup",
+                }
+                version_label = version_labels.get(track.get("version_type"))
+                source = str(track.get("source", "") or "").strip()
+                parts = [duration_text]
+                if source:
+                    parts.append(source[:8])
+                if version_label:
+                    parts.append(version_label)
+                button_text = f"{confidence_marker}  {label} · {' · '.join(parts)}"
+                if len(button_text) > 64:
+                    button_text = button_text[:61] + "..."
+                keyboard.add(
+                    types.InlineKeyboardButton(
+                        button_text,
+                        callback_data=f"ytdl_{session.session_id}_{index}",
+                    )
                 )
 
-        session.audio_results = results
-        session.phase = "audio_candidates"
+            owner_id = session.owner_id
+            if (
+                (include_new_search or bool(session.unavailable_sources))
+                and isinstance(owner_id, int)
+                and not isinstance(owner_id, bool)
+                and owner_id > 0
+            ):
+                keyboard.add(
+                    types.InlineKeyboardButton(
+                        "Новый поиск",
+                        callback_data=f"music_restart_{session.session_id}_{owner_id}",
+                    )
+                )
 
-        keyboard = types.InlineKeyboardMarkup(row_width=1)
-        for index, track in enumerate(results):
-            duration = int(track.get("duration") or 0)
-            mins, secs = divmod(duration, 60)
-            duration_text = f"{mins}:{secs:02d}" if duration else "?"
-            title = track.get("title", "Без названия")
-            artist = track.get("artist", "Неизвестный исполнитель")
-            label = f"{title} — {artist}"
-            if len(label) > 28:
-                label = label[:25] + "..."
-            confidence_marker = {
-                "high": "",
-                "medium": "~",
-                "low": "?",
-            }.get(track.get("match_confidence"), "?")
-            version_labels = {
-                "karaoke": "караоке",
-                "instrumental": "минус",
-                "cover": "кавер",
-                "parody": "пародия",
-                "remix": "ремикс",
-                "nightcore": "nightcore",
-                "slowed_reverb": "slowed",
-                "slowed": "slowed",
-                "speed_up": "sped up",
-                "live": "live",
-                "acoustic": "акустика",
-                "mashup": "mashup",
-            }
-            version_label = version_labels.get(track.get("version_type"))
-            source = str(track.get("source", "") or "").strip()
-            parts = [duration_text]
-            if source:
-                parts.append(source[:8])
-            if version_label:
-                parts.append(version_label)
-            button_text = f"{confidence_marker}  {label} · {' · '.join(parts)}"
-            if len(button_text) > 64:
-                button_text = button_text[:61] + "..."
-            keyboard.add(
-                types.InlineKeyboardButton(
-                    button_text,
-                    callback_data=f"ytdl_{session.session_id}_{index}",
+            if not is_current(chat_id, session):
+                return
+            default_notice = (
+                "YouTube недоступен в этой сессии, а других источников не найдено. "
+                "Нажми «Новый поиск»."
+                if not results and session.unavailable_sources
+                else (
+                    "Выбери подходящую песню\n"
+                    "✓ — сильное совпадение · ≈ — вероятное · ? — альтернативный вариант."
                 )
             )
-
-        if is_current(chat_id, session):
             sent_message = bot.send_message(
                 chat_id,
-                "Выбери подходящую песню\n"
-                "Нашли несколько вариантов. Пометки помогут выбрать нужную версию.",
+                notice or default_notice,
                 reply_markup=keyboard,
             )
-            # Publish the callback target before synchronous SQLite metrics I/O.
-            # Telegram can deliver a button callback as soon as send_message returns.
-            session.results_message_id = getattr(sent_message, "message_id", None)
+            message_id = getattr(sent_message, "message_id", None)
+            session.results_message_id = message_id
+            if isinstance(message_id, int):
+                session.ui_message_ids.add(message_id)
+
             if not session.search_metric_recorded:
                 record_product_metric(
                     "music_search",
@@ -1383,15 +1338,15 @@ def register_music_handlers(
                 session.owner_id,
                 session.session_id,
                 elapsed_ms,
-                getattr(sent_message, "message_id", "unknown"),
+                message_id if message_id is not None else "unknown",
             )
             user_logger.info(
                 "OUT | chat=%s | action=music_search | msg=%s | results=%s | latency_ms=%s | text=%s",
                 chat_id,
-                getattr(sent_message, "message_id", "unknown"),
+                message_id if message_id is not None else "unknown",
                 len(results),
                 round(elapsed_ms),
-                json.dumps("Выбери аудиозапись:", ensure_ascii=False),
+                json.dumps(notice or "Выбери аудиозапись:", ensure_ascii=False),
             )
 
     def search_audio(
@@ -1399,9 +1354,11 @@ def register_music_handlers(
         session: MusicSearchSession,
         query: str,
         song_candidates: list[dict] | None = None,
+        expected: dict | None = None,
     ) -> None:
         """Search YouTube and SoundCloud without losing the active session."""
         session.phase = "audio_search"
+        expected_context = expected
         set_session_id(session.session_id)
         logger.info(
             "Начат поиск аудио. Чат: %s, поиск: %s.",
@@ -1410,14 +1367,22 @@ def register_music_handlers(
         )
 
         def worker() -> None:
-            def call_provider_search(method, *args):
+            def call_provider_search(method, *args, **kwargs):
                 try:
                     parameters = inspect.signature(method).parameters
                 except (TypeError, ValueError):
                     parameters = {}
-                if "cancel_event" in parameters:
-                    return method(*args, cancel_event=session.cancel_event)
-                return method(*args)
+                accepts_kwargs = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+                call_kwargs = {}
+                if "cancel_event" in parameters or accepts_kwargs:
+                    call_kwargs["cancel_event"] = session.cancel_event
+                for key, value in kwargs.items():
+                    if key in parameters or accepts_kwargs:
+                        call_kwargs[key] = value
+                return method(*args, **call_kwargs)
 
             try:
                 if not is_current(chat_id, session):
@@ -1426,13 +1391,50 @@ def register_music_handlers(
                 provider_search_started = time.perf_counter()
                 search_kind = "candidates" if song_candidates else "query"
 
+                used_parallel_fallback = False
                 if song_candidates:
-                    search_method = getattr(
-                        music_service,
-                        "search_candidates",
-                        None,
+                    # Prefer the legacy list API so existing integrations and
+                    # monkeypatched callers keep observing the established contract.
+                    # Use the typed wrapper only when the legacy method is unavailable.
+                    fallback_search_method = getattr(
+                        music_service, "search_candidates_with_fallback", None
                     )
-                    if search_method is None:
+                    if not callable(fallback_search_method):
+                        fallback_search_method = getattr(
+                            music_service, "search_candidates_with_fallback_result", None
+                        )
+                    if (
+                        (len(song_candidates) == 1 or _is_noisy_lyric_candidate(song_candidates[0]))
+                        and callable(fallback_search_method)
+                    ):
+                        try:
+                            fallback_parameters = inspect.signature(
+                                fallback_search_method
+                            ).parameters
+                        except (TypeError, ValueError):
+                            fallback_parameters = {}
+                        fallback_kwargs = {"max_results": 5}
+                        if "cancel_event" in fallback_parameters:
+                            fallback_kwargs["cancel_event"] = session.cancel_event
+                        fallback_value = fallback_search_method(
+                            song_candidates[:5], query, **fallback_kwargs
+                        )
+                        if hasattr(fallback_value, "primary") and hasattr(fallback_value, "alternatives"):
+                            results = list(fallback_value.primary + fallback_value.alternatives) or None
+                        else:
+                            results = fallback_value
+                        used_parallel_fallback = True
+                    else:
+                        search_method = getattr(
+                            music_service, "search_candidates_result", None
+                        )
+                        if not callable(search_method):
+                            search_method = getattr(
+                                music_service, "search_candidates", None
+                            )
+                    if used_parallel_fallback:
+                        pass
+                    elif search_method is None:
                         results = []
                         for song in song_candidates[:5]:
                             query_for_song = (
@@ -1453,16 +1455,20 @@ def register_music_handlers(
                         except (TypeError, ValueError):
                             parameters = {}
                         if "cancel_event" in parameters:
-                            results = search_method(
+                            search_value = search_method(
                                 song_candidates[:5],
                                 max_results=5,
                                 cancel_event=session.cancel_event,
                             )
                         else:
-                            results = search_method(
+                            search_value = search_method(
                                 song_candidates[:5],
                                 max_results=5,
                             )
+                        if hasattr(search_value, "primary") and hasattr(search_value, "alternatives"):
+                            results = list(search_value.primary + search_value.alternatives) or None
+                        else:
+                            results = search_value
 
                     # Raw lyric fragments are not audio-search queries: a
                     # provider may return an unrelated popular track for them.
@@ -1476,11 +1482,15 @@ def register_music_handlers(
                         None,
                     )
                     if (
-                        not results
+                        not used_parallel_fallback
+                        and not results
                         and fallback_candidate is not None
                         and not session.cancel_event.is_set()
                         and is_current(chat_id, session)
                     ):
+                        # Raw lyric fragments are not audio identities. Only
+                        # retry directly when the input independently identifies
+                        # one of the resolved Genius/LRCLIB track candidates.
                         logger.info(
                             "[MUSIC][CANDIDATES][DIRECT_FALLBACK] chat=%s search=%s query_len=%s",
                             chat_id,
@@ -1491,12 +1501,25 @@ def register_music_handlers(
                         if not callable(direct_method):
                             direct_method = getattr(music_service, "search_tracks", None)
                         if callable(direct_method):
-                            results = call_provider_search(direct_method, query)
+                            results = call_provider_search(
+                                direct_method,
+                                query,
+                                expected=fallback_candidate,
+                            )
                 else:
                     search_method = getattr(music_service, "search", None)
                     if search_method is None:
                         search_method = getattr(music_service, "search_tracks")
-                    results = call_provider_search(search_method, query)
+                    expected_candidate = expected_context or (
+                        session.candidates[0]
+                        if session.candidates and isinstance(session.candidates[0], dict)
+                        else None
+                    )
+                    results = call_provider_search(
+                        search_method,
+                        query,
+                        **({"expected": expected_candidate} if expected_candidate else {}),
+                    )
 
                 logger.info(
                     "[PERF] music.audio_search.completed | kind=%s duration_ms=%.1f results=%s",
@@ -1525,7 +1548,11 @@ def register_music_handlers(
                     no_results_text = (
                         "Не удалось найти трек. Попробуй изменить запрос или прислать другую строчку из песни."
                     )
-                    sent_message = bot.send_message(chat_id, no_results_text)
+                    sent_message = send_session_message(
+                        chat_id, session, no_results_text,
+                    )
+                    if sent_message is None:
+                        return
                     elapsed_ms = (time.perf_counter() - session.started_at) * 1000
                     user_logger.info(
                         "OUT | chat=%s | action=music_search | status=no_results | "
@@ -1572,10 +1599,13 @@ def register_music_handlers(
                         chat_id,
                         session.session_id,
                     )
-                    sent_message = bot.send_message(
+                    sent_message = send_session_message(
                         chat_id,
+                        session,
                         "Не получилось найти музыку. Попробуй ещё раз немного позже.",
                     )
+                    if sent_message is None:
+                        return
                     clear_search_status(chat_id, session)
                     logger.info(
                         "[MUSIC][SESSION][ERROR_SHOWN] chat=%s search=%s elapsed_ms=%.1f message_id=%s",
@@ -1720,7 +1750,16 @@ def register_music_handlers(
 
                 context = format_music_clues_context(session.clues[:-1])
                 lyrics_search_started = time.perf_counter()
-                song_data = lyrics_service.search(query, context=context, cancel_event=session.cancel_event)
+                # Resolve lyrics before starting audio discovery. A raw-query
+                # search here races candidate verification and can bypass the
+                # candidate-aware fallback contract (especially for adapters
+                # that expose permissive *args/**kwargs callables).
+                song_data = lyrics_service.search(
+                    query,
+                    context=context,
+                    cancel_event=session.cancel_event,
+                )
+
                 logger.info(
                     "[PERF] music.lyrics_search.completed | duration_ms=%.1f candidates=%s",
                     (time.perf_counter() - lyrics_search_started) * 1000,
@@ -1786,13 +1825,10 @@ def register_music_handlers(
                                     "source": "lrclib",
                                 }]
 
-                if (
-                    len(candidates) > 1
-                    or (
-                        len(candidates) == 1
-                        and float(candidates[0].get("_match_score", 1.0)) < 0.80
-                    )
-                ):
+                noisy_lyrics_verification = bool(
+                    candidates and _is_noisy_lyric_candidate(candidates[0])
+                )
+                if len(candidates) > 1 and not noisy_lyrics_verification:
                     session.candidates = candidates[:5]
                     session.phase = "song_candidates"
                     keyboard = types.InlineKeyboardMarkup(row_width=1)
@@ -1804,11 +1840,15 @@ def register_music_handlers(
                             label,
                             callback_data=f"song_{session.session_id}_{index}",
                         ))
-                    bot.send_message(
+                    sent_message = send_session_message(
                         chat_id,
+                        session,
                         "Нашёл несколько возможных совпадений. Выбери нужную песню:",
                         reply_markup=keyboard,
+                        track_results=True,
                     )
+                    if sent_message is None:
+                        return
                     logger.info(
                         "[MUSIC][LYRICS][SELECTION_REQUIRED] candidates=%s chat=%s search=%s",
                         len(session.candidates), chat_id, session.session_id,
@@ -1824,11 +1864,12 @@ def register_music_handlers(
                         chat_id,
                         session.session_id,
                     )
-                    if is_current(chat_id, session):
-                        bot.send_message(
-                            chat_id,
-                            "Нашли возможное совпадение. Подбираем аудиоверсии — выберешь подходящую.",
-                        )
+                    sent_message = send_session_message(
+                        chat_id,
+                        session,
+                        "Нашли возможное совпадение. Подбираем аудиоверсии — выберешь подходящую.",
+                    )
+                    if sent_message is not None:
                         search_audio(
                             chat_id,
                             session,
@@ -1851,11 +1892,13 @@ def register_music_handlers(
                     session.session_id,
                     len(fallback_query),
                 )
-                bot.send_message(
+                sent_message = send_session_message(
                     chat_id,
+                    session,
                     "Продолжаем поиск по твоей строчке. Проверяем другие варианты…",
                 )
-                search_audio(chat_id, session, fallback_query)
+                if sent_message is not None:
+                    search_audio(chat_id, session, fallback_query)
                 return
 
             except Exception:
@@ -2009,8 +2052,9 @@ def register_music_handlers(
                     session.session_id,
                 )
                 release_session_guard(session)
-                bot.send_message(
+                send_session_message(
                     chat_id,
+                    session,
                     "Не удалось определить исполнителя или название выбранной песни.",
                 )
                 return
@@ -2026,17 +2070,20 @@ def register_music_handlers(
             )
             track_label = html.escape(f"{artist} — {title}")
             try:
-                status_message = bot.send_message(
+                status_message = send_session_message(
                     chat_id,
+                    session,
                     f"<b>Ищу аудио:</b> <code>{track_label}</code>\n\n"
                     "<i>Обычно это занимает 10–15 секунд. Иногда поиск может занять чуть дольше. "
                     "Скину варианты, как только найду.</i>",
                     parse_mode="HTML",
+                    track_status=True,
                 )
+                if status_message is None:
+                    return
             except Exception:
                 release_unowned_session_guard(session)
                 raise
-            session.status_message_id = status_message.message_id
             search_audio(
                 chat_id,
                 session,
@@ -2044,6 +2091,43 @@ def register_music_handlers(
                 song_candidates=[exact_track],
             )
             return
+
+        split_artist_title = getattr(
+            music_service, "_split_artist_title", None
+        )
+        explicit_track = (
+            split_artist_title(query)
+            if callable(split_artist_title)
+            else None
+        )
+        if isinstance(explicit_track, dict):
+            artist = str(explicit_track.get("artist") or "").strip()
+            title = str(explicit_track.get("title") or "").strip()
+            provider_query = f"{artist} {title}".strip()
+            if artist and title:
+                track_label = html.escape(f"{artist} — {title}")
+                try:
+                    status_message = send_session_message(
+                        chat_id,
+                        session,
+                        f"<b>Ищу аудио:</b> <code>{track_label}</code>\n\n"
+                        "<i>Обычно это занимает 10–15 секунд. Иногда поиск может занять чуть дольше. "
+                        "Скину варианты, как только найду.</i>",
+                        parse_mode="HTML",
+                        track_status=True,
+                    )
+                    if status_message is None:
+                        return
+                except Exception:
+                    release_session_guard(session)
+                    raise
+                search_audio(
+                    chat_id,
+                    session,
+                    provider_query,
+                    expected={"artist": artist, "title": title},
+                )
+                return
 
         artist_query = extract_artist_search_query(query)
         if artist_query:
@@ -2054,23 +2138,34 @@ def register_music_handlers(
                 session.session_id,
             )
             try:
-                bot.send_message(
+                sent_message = send_session_message(
                     chat_id,
+                    session,
                     f"Ищу исполнителя\n {artist_query}\n"
                     "Покажу найденные аудиоверсии ниже.",
                 )
+                if sent_message is None:
+                    return
             except Exception:
                 release_session_guard(session)
                 raise
-            search_audio(chat_id, session, artist_query)
+            search_audio(
+                chat_id,
+                session,
+                artist_query,
+                expected={"artist": artist_query},
+            )
             return
 
         try:
-            bot.send_message(
+            sent_message = send_session_message(
                 chat_id,
+                session,
                 f"Ищу по фрагменту\n «{query}»\n"
                 "Проверю текст и подберу аудиоверсии.",
             )
+            if sent_message is None:
+                return
         except Exception:
             release_session_guard(session)
             raise
@@ -2100,19 +2195,30 @@ def register_music_handlers(
             title = str(item.get("title") or "").strip()
             if score < 0.60 or not lyrics or not artist or not title:
                 continue
-            record_id = "genius:" + str(
-                item.get("url") or f"{_normalise_track_identity(artist, title)}"
-            )
+            source_url = str(item.get("url") or "")
+            record_id = _genius_lyrics_record_id(artist, title, source_url)
             record = {
                 "id": record_id,
                 "trackName": title,
                 "artistName": artist,
                 "plainLyrics": lyrics,
                 "provider": "GENIUS",
-                "source_url": str(item.get("url") or ""),
+                "source_url": source_url,
                 "_match_score": score,
                 "_query_terms": {"lyric_fragment": query},
             }
+            lyrics_cache = getattr(lyrics_service, "cache", None)
+            if lyrics_cache is not None:
+                try:
+                    lyrics_cache.set_lyrics_record(record_id, record)
+                except Exception:
+                    logger.warning(
+                        "[MUSIC][LYRICS][GENIUS_CACHE_WRITE_FAILED] "
+                        "track_id=%s session=%s",
+                        record_id,
+                        session.session_id,
+                        exc_info=True,
+                    )
             candidates.append((artist, title, "GENIUS", record))
         return candidates
 
@@ -2344,13 +2450,45 @@ def register_music_handlers(
         if session is None:
             return False
 
-        if (
-            session.phase == "audio_candidates"
-            and len(user_text.split()) >= 4
-            and not is_music_refinement(user_text)
-            and not is_artist_hint(user_text)
-        ):
+        if _should_ignore_long_audio_refinement(session, user_text):
             return False
+
+        # Version requests such as "speed up" refine the active music search.
+        # Route them here instead of sending them to the general AI handler,
+        # which could classify them as a new search and replace the old session.
+        variant = _detect_session_music_variant(session, user_text)
+        if variant:
+            clues = list(session.clues)
+            if clues or session.candidates:
+                guard_id, allowed = acquire_music_request(chat_id, actor_id, len(user_text or ""))
+                if not allowed:
+                    return True
+                updated_session = create_session(chat_id, clues, actor_id=actor_id)
+                updated_session.candidates = list(session.candidates[:1])
+                updated_session.guard_user_id = guard_id
+                set_session_id(updated_session.session_id)
+                variant_query = _build_music_variant_query(
+                    clues,
+                    updated_session.candidates,
+                    variant,
+                )
+                logger.info(
+                    "[MUSIC][SESSION][VARIANT] variant=%s chat=%s search=%s",
+                    variant,
+                    chat_id,
+                    updated_session.session_id,
+                )
+                notify_admitted()
+                try:
+                    bot.send_message(
+                        chat_id,
+                        f"Понял, ищу эту песню в версии {variant}…",
+                    )
+                except Exception:
+                    release_session_guard(updated_session)
+                    raise
+                search_audio(chat_id, updated_session, variant_query)
+                return True
 
         feedback_requested = (
             _is_explicit_music_rejection(user_text)
@@ -2415,38 +2553,6 @@ def register_music_handlers(
                 raise
             search_audio(chat_id, artist_session, artist_query)
             return True
-
-        # Version requests such as "speed up" refine the active music search.
-        # Route them here instead of sending them to the general AI handler,
-        # which could classify them as a new search and replace the old session.
-        variant = detect_music_variant(user_text) if session.mode != "lyrics" else None
-        if variant:
-            clues = list(session.clues)
-            if clues:
-                guard_id, allowed = acquire_music_request(chat_id, actor_id, len(user_text or ""))
-                if not allowed:
-                    return True
-                updated_session = create_session(chat_id, clues, actor_id=actor_id)
-                updated_session.guard_user_id = guard_id
-                set_session_id(updated_session.session_id)
-                variant_query = f"{clues[-1]} {variant}".strip()
-                logger.info(
-                    "[MUSIC][SESSION][VARIANT] variant=%s chat=%s search=%s",
-                    variant,
-                    chat_id,
-                    updated_session.session_id,
-                )
-                notify_admitted()
-                try:
-                    bot.send_message(
-                        chat_id,
-                        f"Понял, ищу эту песню в версии {variant}…",
-                    )
-                except Exception:
-                    release_session_guard(updated_session)
-                    raise
-                search_audio(chat_id, updated_session, variant_query)
-                return True
 
         words = user_text.split()
         # Во время активного сетевого поиска не перехватываем обычную
@@ -2559,6 +2665,13 @@ def register_music_handlers(
         new_session.guard_user_id = guard_id
         set_session_id(new_session.session_id)
         query = new_session.clues[-1]
+        if (
+            new_session.mode == "lyrics"
+            and len(new_session.clues) > 1
+            and len(new_session.clues[-2].split()) <= 4
+        ):
+            # Preserve a short earlier clue as additional evidence during lyrics refinement.
+            query = " ".join(new_session.clues[-2:])
         logger.info(
             "Получено уточнение музыкального поиска. Чат: %s, поиск: %s, подсказок: %s.",
             chat_id,
@@ -2862,6 +2975,9 @@ def register_music_handlers(
                         download_kwargs = {"cancel_event": session.cancel_event}
                         if "attempt_id" in download_parameters:
                             download_kwargs["attempt_id"] = attempt_id
+                        download_failure_reasons: list[str] = []
+                        if "on_failure" in download_parameters:
+                            download_kwargs["on_failure"] = download_failure_reasons.append
                         downloaded = download_method(
                             candidate_track["url"],
                             str(attempt_base),
@@ -2946,6 +3062,49 @@ def register_music_handlers(
                             attempt_id=attempt_id,
                             reason="provider_returned_no_file",
                         )
+                        failure_reason = (
+                            download_failure_reasons[-1]
+                            if download_failure_reasons
+                            else None
+                        )
+                        if failure_reason in {
+                            "youtube_bot_check",
+                            "youtube_sign_in_required",
+                        }:
+                            session.unavailable_sources.add("youtube")
+                            session.audio_results = _filter_unavailable_audio_results(
+                                session,
+                                session.audio_results,
+                            )
+                            logger.warning(
+                                "[MUSIC][DOWNLOAD][SOURCE_DISABLED] provider=YouTube "
+                                "reason=%s remaining=%s chat=%s search=%s",
+                                failure_reason,
+                                len(session.audio_results),
+                                chat_id,
+                                session.session_id,
+                            )
+                            send_audio_results(
+                                chat_id,
+                                session,
+                                session.audio_results,
+                                include_new_search=True,
+                                notice=(
+                                    (
+                                        "YouTube временно требует входа или проверки. Убрал "
+                                        "все YouTube-варианты. Выбери доступный источник ниже "
+                                        "или нажми «Новый поиск»."
+                                    )
+                                    if session.audio_results
+                                    else (
+                                        "YouTube временно требует входа или проверки. "
+                                        "Других доступных источников в этой выдаче нет. "
+                                        "Нажми «Новый поиск»."
+                                    )
+                                ),
+                            )
+                            return
+
                         failed_url = track.get("url")
                         session.audio_results = [
                             item
@@ -2960,8 +3119,9 @@ def register_music_handlers(
                                 session.session_id,
                                 len(session.audio_results),
                             )
-                            bot.send_message(
+                            send_session_message(
                                 chat_id,
+                                session,
                                 "Не удалось скачать именно этот источник "
                                 "(возможно, DRM или ограничение площадки). "
                                 "Я не буду подменять песню случайной — выбери другой вариант:",
@@ -2981,8 +3141,9 @@ def register_music_handlers(
                                 chat_id,
                                 session.session_id,
                             )
-                            bot.send_message(
+                            send_session_message(
                                 chat_id,
+                                session,
                                 "Источник выбранной песни недоступен, "
                                 "а других вариантов не осталось. Пришли другую строчку "
                                 "или уточни исполнителя — попробую найти другой источник.",
@@ -3017,10 +3178,13 @@ def register_music_handlers(
                     )
                     if is_current(chat_id, session):
                         session.phase = "audio_candidates"
-                        bot.send_message(
+                        sent_message = send_session_message(
                             chat_id,
+                            session,
                             "Сейчас много одновременных отправок. Выбери трек ещё раз чуть позже.",
                         )
+                        if sent_message is None:
+                            return
                         send_audio_results(
                             chat_id,
                             session,
@@ -3140,8 +3304,9 @@ def register_music_handlers(
                 reject_markup = _build_music_reject_markup(session)
                 if is_current(chat_id, session) and reject_markup is not None:
                     try:
-                        bot.send_message(
+                        send_session_message(
                             chat_id,
+                            session,
                             "Если это не та песня, нажми кнопку — попрошу другую подсказку.",
                             reply_markup=reject_markup,
                         )
@@ -3193,8 +3358,9 @@ def register_music_handlers(
                         session.awaiting_clue_expires_at = (
                             time.monotonic() + AWAITING_CLUE_TTL_SECONDS
                         )
-                        bot.send_message(
+                        send_session_message(
                             chat_id,
+                            session,
                             "Telegram не подтвердил результат отправки. Файл мог уже прийти — "
                             "сначала проверь чат, чтобы не получить дубликат. Если файла нет, "
                             "запусти поиск заново.",
@@ -3215,8 +3381,9 @@ def register_music_handlers(
                         session.session_id,
                     )
                     if is_current(chat_id, session):
-                        bot.send_message(
+                        send_session_message(
                             chat_id,
+                            session,
                             "Трек отправлен. Не удалось только обновить сообщение с результатами.",
                         )
                 elif is_current(chat_id, session):
@@ -3245,8 +3412,9 @@ def register_music_handlers(
                         track.get("source", "unknown"),
                         type(exc).__name__,
                     )
-                    bot.send_message(
+                    send_session_message(
                         chat_id,
+                        session,
                         "Не получилось скачать этот источник. Попробуй другой вариант.",
                     )
 
@@ -3327,7 +3495,9 @@ def register_music_handlers(
         start_download(chat_id, session, index, call.message.message_id, actor_id)
 
     @bot.message_handler(commands=["music"])
-    @bot.message_handler(func=lambda message: message.text in {MUSIC_BUTTON, "Музыка "})
+    @bot.message_handler(
+        func=lambda message: getattr(message, "text", None) in MUSIC_BUTTON_ALIASES
+    )
     def show_music_menu(message):
         chat_id = message.chat.id
         actor_id = get_message_actor_id(message)
@@ -3784,7 +3954,7 @@ def register_music_handlers(
         return pages
 
     def handle_stale_lyrics_callback(call, chat_id: int, track_id: str) -> None:
-        safe_answer_callback_query(bot, 
+        safe_answer_callback_query(bot,
             call.id, text="Текст устарел, повторите поиск", show_alert=False,
         )
         try:
@@ -3819,6 +3989,63 @@ def register_music_handlers(
             if current_message_id == call.message.message_id and scope_key in music_ui_access:
                 music_ui_access[scope_key] = time.monotonic()
                 music_ui_access.move_to_end(scope_key)
+
+        if action.startswith("restart_"):
+            try:
+                session_raw, owner_raw = action.removeprefix("restart_").split("_", 1)
+                session_id = int(session_raw)
+                owner_id = int(owner_raw)
+            except (TypeError, ValueError):
+                safe_answer_callback_query(bot, call.id)
+                return
+            if owner_id != actor_id:
+                safe_answer_callback_query(bot, call.id)
+                return
+            session = current_session(chat_id, session_id, actor_id=actor_id)
+            if session is None or session.phase != "audio_candidates":
+                safe_answer_callback_query(
+                    bot, call.id, text="Эта выдача уже устарела. Запусти новый поиск."
+                )
+                return
+            with session.ui_lock:
+                if (
+                    not is_current(chat_id, session)
+                    or session.results_message_id != call.message.message_id
+                ):
+                    safe_answer_callback_query(
+                        bot, call.id, text="Эта выдача уже устарела. Запусти новый поиск."
+                    )
+                    return
+                session.ui_message_ids.discard(call.message.message_id)
+                session.results_message_id = None
+                try:
+                    bot.delete_message(chat_id, call.message.message_id)
+                except Exception:
+                    logger.debug(
+                        "Не удалось удалить список перед новым поиском.",
+                        exc_info=True,
+                    )
+            if not cancel_session_if_current(chat_id, session):
+                safe_answer_callback_query(
+                    bot, call.id, text="Уже запущен другой поиск."
+                )
+                return
+            safe_answer_callback_query(bot, call.id)
+            record_user_callback(call)
+            mode_session_id = music_pending.set(scope_key, "search")
+            set_session_id(mode_session_id)
+            mode_logger.info("mode.activated | mode=search | source=restart_button")
+            keyboard = types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("Назад", callback_data="music_menu")
+            )
+            show_music_screen(
+                chat_id,
+                MUSIC_PROMPTS["search"],
+                keyboard,
+                "search",
+                actor_id=actor_id,
+            )
+            return
 
         if action.startswith("reject_"):
             try:

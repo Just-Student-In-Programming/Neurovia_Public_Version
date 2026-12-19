@@ -3,6 +3,7 @@
 Тексты LRCLIB кэшируются по ID трека в общем кэше музыкального поиска.
 """
 
+import copy
 import hashlib
 from email.utils import parsedate_to_datetime
 import json
@@ -19,6 +20,8 @@ import requests
 
 import config
 from services.music_search_utils import clean_music_clue
+from services.provider_outcome import ProviderOutcome, ProviderStatus
+from services.text_normalization import normalize_text, transliterate_words
 from services.groq_usage import chat_completion
 
 
@@ -28,6 +31,14 @@ LYRIC_CANDIDATE_VERIFY_LIMIT = 8
 LYRIC_SEARCH_CLUE_LIMIT = 2
 LYRICS_SEARCH_TIMEOUT_SECONDS = 30.0
 
+# Process-wide concurrency gates: separate LyricsService instances must share
+# the same provider limits. Instance aliases below preserve test integrations.
+_GENIUS_SEMAPHORE = threading.BoundedSemaphore(3)
+_LRCLIB_SEMAPHORE = threading.BoundedSemaphore(1)
+_LRCLIB_RATE_LOCK = threading.Lock()
+_LRCLIB_NEXT_REQUEST_AT = 0.0
+_LRCLIB_RETRY_AT = 0.0
+LYRIC_AI_VERIFY_TIMEOUT_SECONDS = 10.0
 
 
 _LYRIC_IGNORED_WORDS = {
@@ -50,23 +61,12 @@ def _significant_lyric_words(value: str) -> list[str]:
 
 def _lyric_match_score(query: str, lyrics: str) -> float:
     """Оценивает реальную близость значимых слов, а не только факт fuzzy-совпадения."""
-    transliteration = str.maketrans({
-        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d",
-        "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "y",
-        "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
-        "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
-        "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh",
-        "щ": "shch", "ы": "y", "э": "e", "ю": "yu", "я": "ya",
-        "ь": "", "ъ": "",
-    })
-    query_words = [
-        word.translate(transliteration)
-        for word in _significant_lyric_words(query)
-    ]
-    lyric_words = [
-        word.translate(transliteration)
-        for word in _significant_lyric_words(lyrics)
-    ]
+    query_words = transliterate_words(
+        " ".join(_significant_lyric_words(query))
+    ).split()
+    lyric_words = transliterate_words(
+        " ".join(_significant_lyric_words(lyrics))
+    ).split()
     if not query_words or not lyric_words:
         return 0.0
 
@@ -154,10 +154,8 @@ def _find_contiguous_lyric_match(
 
 
 def _normalise(value: str) -> str:
-    """Нормализует строку для сравнения названий и исполнителей."""
-    value = (value or "").lower().replace("ё", "е")
-    value = re.sub(r"[^\w\s]", " ", value)
-    return " ".join(value.split())
+    """Нормализует строку через общий music metadata normalizer."""
+    return normalize_text(value)
 
 
 def _lyrics_payload_quality(record: dict[str, Any]) -> tuple[int, int, int]:
@@ -204,19 +202,39 @@ class LyricsService:
 
     def __init__(self, client=None, cache=None):
         self.client = client
+        # SQLiteMusicCache stores complete lyric records by track ID across restarts.
         self.cache = cache
+        # This bounded in-memory cache stores Genius search candidates by query/context
+        # for 15 minutes; it is separate from the persistent full-lyrics cache above.
         self._result_cache: OrderedDict[str, tuple[float, dict, int]] = OrderedDict()
         self._result_cache_size = 0
         self._result_cache_max_bytes = 2 * 1024 * 1024
         self._result_cache_max_entries = 128
         self._result_cache_lock = threading.Lock()
-        self._genius_semaphore = threading.BoundedSemaphore(3)
-        # Для LRCLIB выделен отдельный последовательный канал и общий период ожидания после ошибки.
-        self._lrclib_semaphore = threading.BoundedSemaphore(1)
-        self._lrclib_rate_lock = threading.Lock()
-        self._lrclib_next_request_at = 0.0
-        self._lrclib_retry_at = 0.0
+        # Keep instance aliases for existing patch.object/monkeypatch integrations.
+        self._genius_semaphore = _GENIUS_SEMAPHORE
+        self._provider_outcome_local = threading.local()
+        self._lrclib_semaphore = _LRCLIB_SEMAPHORE
+        self._lrclib_rate_lock = _LRCLIB_RATE_LOCK
 
+
+    @property
+    def _lrclib_next_request_at(self) -> float:
+        return _LRCLIB_NEXT_REQUEST_AT
+
+    @_lrclib_next_request_at.setter
+    def _lrclib_next_request_at(self, value: float) -> None:
+        global _LRCLIB_NEXT_REQUEST_AT
+        _LRCLIB_NEXT_REQUEST_AT = value
+
+    @property
+    def _lrclib_retry_at(self) -> float:
+        return _LRCLIB_RETRY_AT
+
+    @_lrclib_retry_at.setter
+    def _lrclib_retry_at(self, value: float) -> None:
+        global _LRCLIB_RETRY_AT
+        _LRCLIB_RETRY_AT = value
 
     @staticmethod
     def _close_genius_session(genius) -> None:
@@ -264,7 +282,7 @@ class LyricsService:
         raw = " ".join((query or "").split())
 
         def explicit_artist_track() -> dict[str, str | None] | None:
-            match = re.fullmatch(r"(.+?)\s+[-—]\s+(.+)", raw)
+            match = re.fullmatch(r"(.+?)\s+[-—–]\s+(.+)", raw)
             if match is None:
                 return None
             artist_name, track_name = (
@@ -388,7 +406,14 @@ class LyricsService:
         params: dict[str, str] | None = None,
         cancel_event: threading.Event | None = None,
     ):
-        """Выполняет LRCLIB HTTP-запрос через общий лимитер и Retry-After cooldown."""
+        """Выполняет LRCLIB HTTP-запрос через общий лимитер и Retry-After cooldown.
+
+        Вызывается фоновыми worker-потоками музыкальной очереди, не polling-потоком
+        TeleBot. Ответы 429/503 не запускают sleep/retry: сохраняется cooldown и
+        текущий вызов сразу возвращает None. Пауза 0.7 с ограничивает RPS и
+        прерывается через cancel_event, если задача отменена.
+        """
+        global _LRCLIB_NEXT_REQUEST_AT, _LRCLIB_RETRY_AT
         if cancel_event is not None and cancel_event.is_set():
             return None
 
@@ -408,12 +433,12 @@ class LyricsService:
         try:
             with self._lrclib_rate_lock:
                 now = time.monotonic()
-                if now < self._lrclib_retry_at:
+                if now < _LRCLIB_RETRY_AT:
                     logger.info("LRCLIB request deferred until Retry-After expires.")
                     return None
 
-                scheduled_at = max(now, self._lrclib_next_request_at)
-                self._lrclib_next_request_at = scheduled_at + 0.7
+                scheduled_at = max(now, _LRCLIB_NEXT_REQUEST_AT)
+                _LRCLIB_NEXT_REQUEST_AT = scheduled_at + 0.7
                 wait_seconds = scheduled_at - now
 
             if wait_seconds:
@@ -426,7 +451,7 @@ class LyricsService:
             if cancel_event is not None and cancel_event.is_set():
                 return None
             with self._lrclib_rate_lock:
-                if time.monotonic() < self._lrclib_retry_at:
+                if time.monotonic() < _LRCLIB_RETRY_AT:
                     logger.info("LRCLIB request cancelled by active Retry-After cooldown.")
                     return None
 
@@ -458,8 +483,8 @@ class LyricsService:
                         retry_delay = 1.0
 
                 with self._lrclib_rate_lock:
-                    self._lrclib_retry_at = max(
-                        self._lrclib_retry_at,
+                    _LRCLIB_RETRY_AT = max(
+                        _LRCLIB_RETRY_AT,
                         time.monotonic() + retry_delay,
                     )
                 logger.warning(
@@ -597,6 +622,54 @@ class LyricsService:
                     "cache=%s lyrics_chars=%s",
                     record_id, title, artist, cache_status, len(lyrics),
                 )
+                return record
+            return None
+
+        def genius_short_fragment_record() -> dict[str, Any] | None:
+            """Resolve 3+ word title-only input through Genius lyric search."""
+            if (
+                not require_lyrics
+                or not track_name
+                or artist_name
+                or lyric_fragment
+                or not 3 <= len(track_name.split()) <= 4
+                or not config.GENIUS_TOKEN
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
+                return None
+            result = self.search(
+                track_name,
+                cancel_event=cancel_event,
+                force_lyric_search=True,
+            )
+            candidates = result.get("candidates", []) if isinstance(result, dict) else []
+            for candidate in candidates[:3]:
+                lyrics = candidate.get("_verified_lyrics")
+                if not isinstance(lyrics, str) or not lyrics.strip():
+                    continue
+                score = _lyric_match_score(track_name, lyrics)
+                if score < 0.80:
+                    continue
+                title = _clean_genius_metadata(candidate.get("title") or "")
+                artist = _clean_genius_metadata(candidate.get("artist") or "")
+                if not title or not artist:
+                    continue
+                source_url = str(candidate.get("url") or "").strip()
+                identity_source = f"{_normalise(artist)}\\0{_normalise(title)}\\0{source_url}"
+                record_id = "g" + hashlib.sha256(identity_source.encode("utf-8")).hexdigest()[:20]
+                record = {
+                    "id": record_id, "trackName": title, "artistName": artist,
+                    "albumName": "", "duration": None, "instrumental": False,
+                    "plainLyrics": lyrics.strip(), "syncedLyrics": None,
+                    "provider": "GENIUS", "source_url": source_url,
+                    "_query_terms": {**terms, "lyric_fragment": track_name},
+                    "_match_score": score,
+                }
+                if self.cache is not None:
+                    try:
+                        self.cache.set_lyrics_record(record_id, record)
+                    except Exception:
+                        logger.warning("Genius short-fragment cache write failed.", exc_info=True)
                 return record
             return None
 
@@ -892,105 +965,152 @@ class LyricsService:
                     ):
                         break
 
-        if not records:
-            fallback_query = (
-                " ".join(part for part in (track_name, artist_name) if part)
-                or query
-            )
+        if not records and not (track_name or artist_name):
             add_records(self._lrclib_search(
-                {"q": fallback_query},
+                {"q": query},
                 cancel_event=cancel_event,
             ))
 
         if cancel_event is not None and cancel_event.is_set():
             return None
 
-        ranked: list[tuple[float, dict[str, Any]]] = []
         query_words = _significant_lyric_words(lyric_fragment or "")
-        for record in records:
-            lyrics = self._plain_lyrics(record)
-            if require_lyrics and (not lyrics or record.get("instrumental")):
-                continue
 
-            lyric_match = False
-            if lyric_fragment:
-                lyric_match = _find_contiguous_lyric_match(
-                    query_words,
-                    _significant_lyric_words(lyrics),
-                ) is not None
-                if not lyric_match:
+        def rank_records(
+            items: list[dict[str, Any]],
+            *,
+            title_query: str | None = track_name,
+        ) -> list[tuple[float, dict[str, Any]]]:
+            ranked_items: list[tuple[float, dict[str, Any]]] = []
+            for record in items:
+                lyrics = self._plain_lyrics(record)
+                if require_lyrics and (not lyrics or record.get("instrumental")):
                     continue
 
-            actual_title = str(
-                record.get("trackName") or record.get("name") or ""
-            ).strip()
-            actual_artist = str(record.get("artistName") or "").strip()
-            title_score = (
-                SequenceMatcher(
-                    None, _normalise(track_name), _normalise(actual_title)
-                ).ratio()
-                if track_name else 1.0
-            )
-            artist_score = (
-                SequenceMatcher(
-                    None, _normalise(artist_name), _normalise(actual_artist)
-                ).ratio()
-                if artist_name else 1.0
-            )
-            combined_query = bool(
-                track_name
-                and not artist_name
-                and len(_normalise(track_name).split()) > 1
-            )
-            if track_name and not combined_query and title_score < 0.72:
-                continue
-            if artist_name and artist_score < 0.72:
-                continue
+                lyric_match = False
+                if lyric_fragment:
+                    lyric_match = _find_contiguous_lyric_match(
+                        query_words,
+                        _significant_lyric_words(lyrics),
+                    ) is not None
+                    if not lyric_match:
+                        continue
 
-            if combined_query:
-                metadata_score = max(
-                    title_score,
+                actual_title = str(
+                    record.get("trackName") or record.get("name") or ""
+                ).strip()
+                actual_artist = str(record.get("artistName") or "").strip()
+                title_score = (
                     SequenceMatcher(
-                        None,
-                        _normalise(track_name),
-                        _normalise(f"{actual_title} {actual_artist}"),
-                    ).ratio(),
-                    SequenceMatcher(
-                        None,
-                        _normalise(track_name),
-                        _normalise(f"{actual_artist} {actual_title}"),
-                    ).ratio(),
+                        None, _normalise(title_query), _normalise(actual_title)
+                    ).ratio()
+                    if title_query else 1.0
                 )
-                if metadata_score < 0.72:
-                    continue
-            elif track_name or artist_name:
-                score_parts = []
-                if track_name:
-                    score_parts.append(title_score)
-                if artist_name:
-                    score_parts.append(artist_score)
-                metadata_score = sum(score_parts) / len(score_parts)
-            else:
-                normalized_query = _normalise(query)
-                metadata_score = max(
+                artist_score = (
                     SequenceMatcher(
-                        None,
-                        normalized_query,
-                        _normalise(f"{actual_title} {actual_artist}"),
-                    ).ratio(),
-                    SequenceMatcher(
-                        None,
-                        normalized_query,
-                        _normalise(f"{actual_artist} {actual_title}"),
-                    ).ratio(),
+                        None, _normalise(artist_name), _normalise(actual_artist)
+                    ).ratio()
+                    if artist_name else 1.0
                 )
-                if not lyric_match and metadata_score < 0.72:
+                combined_query = bool(
+                    title_query
+                    and not artist_name
+                    and len(_normalise(title_query).split()) > 1
+                )
+                if title_query and not combined_query and title_score < 0.72:
+                    continue
+                if artist_name and artist_score < 0.72:
                     continue
 
-            ranked.append((metadata_score + (1.0 if lyric_match else 0.0), record))
+                if combined_query:
+                    metadata_score = max(
+                        title_score,
+                        SequenceMatcher(
+                            None,
+                            _normalise(title_query),
+                            _normalise(f"{actual_title} {actual_artist}"),
+                        ).ratio(),
+                        SequenceMatcher(
+                            None,
+                            _normalise(title_query),
+                            _normalise(f"{actual_artist} {actual_title}"),
+                        ).ratio(),
+                    )
+                    if metadata_score < 0.72:
+                        continue
+                elif title_query or artist_name:
+                    score_parts = []
+                    if title_query:
+                        score_parts.append(title_score)
+                    if artist_name:
+                        score_parts.append(artist_score)
+                    metadata_score = sum(score_parts) / len(score_parts)
+                else:
+                    normalized_query = _normalise(query)
+                    metadata_score = max(
+                        SequenceMatcher(
+                            None,
+                            normalized_query,
+                            _normalise(f"{actual_title} {actual_artist}"),
+                        ).ratio(),
+                        SequenceMatcher(
+                            None,
+                            normalized_query,
+                            _normalise(f"{actual_artist} {actual_title}"),
+                        ).ratio(),
+                    )
+                    if not lyric_match and metadata_score < 0.72:
+                        continue
+
+                ranked_items.append(
+                    (metadata_score + (1.0 if lyric_match else 0.0), record)
+                )
+            return ranked_items
+
+        ranked = rank_records(records)
+        if not ranked and (track_name or artist_name):
+            fallback_query = (
+                _clean_genius_metadata(
+                    f"{track_name or ''} {artist_name or ''}".strip()
+                )
+                or track_name
+                or artist_name
+            )
+            strict_q_query = (
+                artist_name
+                if not track_name
+                else track_name
+                if not artist_name and len(_normalise(track_name).split()) > 1
+                else ""
+            )
+            fallback_query_is_new = (
+                normalize_text(fallback_query) != normalize_text(strict_q_query)
+            )
+            if (
+                fallback_query
+                and fallback_query_is_new
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                fallback_records = self._lrclib_search(
+                    {"q": fallback_query}, cancel_event=cancel_event
+                )
+                add_records(fallback_records)
+                fallback_track_name = (
+                    _clean_genius_metadata(track_name) or track_name
+                )
+                ranked = rank_records(
+                    records,
+                    title_query=fallback_track_name,
+                )
+                if ranked:
+                    logger.info(
+                        "[LRCLIB][LOOKUP][FUZZY_FALLBACK] query_fields=%s results=%s",
+                        "track,artist" if track_name and artist_name else "track" if track_name else "artist",
+                        len(ranked),
+                    )
 
         if not ranked:
-            genius_record = verified_genius_record() or genius_title_record()
+            genius_record = verified_genius_record() or genius_title_record() or genius_short_fragment_record()
             if genius_record is not None:
                 return genius_record
             if require_lyrics and genius_candidates_without_lyrics:
@@ -1123,7 +1243,7 @@ class LyricsService:
         # Keep simple title queries deterministic and avoid spending another Groq
         # classification request on the same user input.
         raw_query = " ".join((query or "").split())
-        explicit = re.fullmatch(r"(.+?)\s+[-—]\s+(.+)", raw_query)
+        explicit = re.fullmatch(r"(.+?)\s+[-—–]\s+(.+)", raw_query)
         if explicit:
             artist_name, track_name = (
                 part.strip() for part in explicit.groups()
@@ -1176,64 +1296,87 @@ class LyricsService:
             lrclib_params,
             cancel_event=cancel_event,
         )
-        if not lrclib_records and (track_name or artist_name):
-            lrclib_records = self._lrclib_search(
-                {"q": " ".join(part for part in (track_name, artist_name) if part)},
-                cancel_event=cancel_event,
-            )
+        def process_lrclib_records(
+            items: list[dict[str, Any]],
+            *,
+            title_query: str | None = track_name,
+        ) -> None:
+            for item in items:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                artist = str(item.get("artistName") or "").strip()
+                title = str(item.get("trackName") or item.get("name") or "").strip()
+                lyrics = self._plain_lyrics(item)
+                if not artist or not title or not lyrics or item.get("instrumental"):
+                    continue
+                title_score = (
+                    SequenceMatcher(None, _normalise(title_query), _normalise(title)).ratio()
+                    if title_query else 1.0
+                )
+                artist_score = (
+                    SequenceMatcher(None, _normalise(artist_name), _normalise(artist)).ratio()
+                    if artist_name else 1.0
+                )
+                score_parts = []
+                if track_name:
+                    score_parts.append(title_score)
+                if artist_name:
+                    score_parts.append(artist_score)
+                score = sum(score_parts) / len(score_parts) if score_parts else 0.0
+                if (track_name and title_score < 0.85) or (
+                    artist_name and artist_score < 0.85
+                ):
+                    continue
+                record_id = item.get("id")
+                if record_id is None:
+                    continue
+                record = {
+                    "id": record_id,
+                    "trackName": title,
+                    "artistName": artist,
+                    "albumName": str(item.get("albumName") or ""),
+                    "duration": item.get("duration"),
+                    "instrumental": False,
+                    "plainLyrics": item.get("plainLyrics"),
+                    "syncedLyrics": item.get("syncedLyrics"),
+                    "provider": "LRCLIB",
+                    "source_url": f"https://lrclib.net/api/get/{record_id}",
+                    "_query_terms": terms,
+                }
+                if self.cache is not None:
+                    try:
+                        self.cache.set_lyrics_record(record_id, record)
+                    except Exception:
+                        logger.warning(
+                            "LRCLIB candidate cache write failed.",
+                            exc_info=True,
+                        )
+                add_candidate(score, artist, title, "LRCLIB", record)
+    
 
-        for item in lrclib_records:
-            if cancel_event is not None and cancel_event.is_set():
-                return []
-            artist = str(item.get("artistName") or "").strip()
-            title = str(item.get("trackName") or item.get("name") or "").strip()
-            lyrics = self._plain_lyrics(item)
-            if not artist or not title or not lyrics or item.get("instrumental"):
-                continue
-            title_score = (
-                SequenceMatcher(None, _normalise(track_name), _normalise(title)).ratio()
-                if track_name else 1.0
+        process_lrclib_records(lrclib_records)
+        if not unique and (track_name or artist_name) and (
+            cancel_event is None or not cancel_event.is_set()
+        ):
+            fallback_query = (
+                _clean_genius_metadata(
+                    " ".join(part for part in (track_name, artist_name) if part)
+                )
+                or track_name
+                or artist_name
             )
-            artist_score = (
-                SequenceMatcher(None, _normalise(artist_name), _normalise(artist)).ratio()
-                if artist_name else 1.0
-            )
-            score_parts = []
-            if track_name:
-                score_parts.append(title_score)
-            if artist_name:
-                score_parts.append(artist_score)
-            score = sum(score_parts) / len(score_parts) if score_parts else 0.0
-            if (track_name and title_score < 0.85) or (
-                artist_name and artist_score < 0.85
-            ):
-                continue
-            record_id = item.get("id")
-            if record_id is None:
-                continue
-            record = {
-                "id": record_id,
-                "trackName": title,
-                "artistName": artist,
-                "albumName": str(item.get("albumName") or ""),
-                "duration": item.get("duration"),
-                "instrumental": False,
-                "plainLyrics": item.get("plainLyrics"),
-                "syncedLyrics": item.get("syncedLyrics"),
-                "provider": "LRCLIB",
-                "source_url": f"https://lrclib.net/api/get/{record_id}",
-                "_query_terms": terms,
-            }
-            if self.cache is not None:
-                try:
-                    self.cache.set_lyrics_record(record_id, record)
-                except Exception:
-                    logger.warning(
-                        "LRCLIB candidate cache write failed.",
-                        exc_info=True,
-                    )
-            add_candidate(score, artist, title, "LRCLIB", record)
-
+            strict_q = str(lrclib_params.get("q") or "").strip()
+            if fallback_query and normalize_text(fallback_query) != normalize_text(strict_q):
+                fallback_records = self._lrclib_search(
+                    {"q": fallback_query}, cancel_event=cancel_event
+                )
+                fallback_track_name = (
+                    _clean_genius_metadata(track_name) or track_name
+                )
+                process_lrclib_records(
+                    fallback_records,
+                    title_query=fallback_track_name,
+                )
         if (
             track_name
             and config.GENIUS_TOKEN
@@ -1387,7 +1530,9 @@ class LyricsService:
             try:
                 cached = self.cache.get_lyrics_record(identity)
                 if cached is not None:
-                    return cached
+                    if self._plain_lyrics(cached) and not cached.get("instrumental"):
+                        return dict(cached)
+                    self.cache.delete_lyrics_record(identity)
             except Exception:
                 logger.warning("Lyrics cache read failed.", exc_info=True)
 
@@ -1441,6 +1586,9 @@ class LyricsService:
                 return None
             remaining = acquire_deadline - time.monotonic()
             if remaining <= 0:
+                self._provider_outcome_local.outcome = (
+                    ProviderStatus.TRANSIENT_ERROR, "TimeoutError", True,
+                )
                 if deadline is not None and time.monotonic() >= deadline:
                     return None
                 raise TimeoutError("Genius concurrency limit reached")
@@ -1452,8 +1600,21 @@ class LyricsService:
             if cancel_event is not None and cancel_event.is_set():
                 return None
             if deadline is not None and time.monotonic() >= deadline:
+                self._provider_outcome_local.outcome = (
+                    ProviderStatus.TRANSIENT_ERROR, "DeadlineExceeded", True,
+                )
                 return None
             return method(*args, **kwargs)
+        except (requests.RequestException, TimeoutError) as exc:
+            self._provider_outcome_local.outcome = (
+                ProviderStatus.TRANSIENT_ERROR, type(exc).__name__, True,
+            )
+            raise
+        except Exception as exc:
+            self._provider_outcome_local.outcome = (
+                ProviderStatus.SYSTEM_ERROR, type(exc).__name__, False,
+            )
+            raise
         finally:
             self._genius_semaphore.release()
 
@@ -1474,7 +1635,7 @@ class LyricsService:
                 self._result_cache_size -= size
                 return None
             self._result_cache.move_to_end(key)
-            return json.loads(json.dumps(result, ensure_ascii=False))
+            return copy.deepcopy(result)
 
     def _store_cached_result(self, key: str, result: dict) -> None:
         payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -1708,12 +1869,24 @@ class LyricsService:
                         return True
         return False
 
-    def _ai_verify_lyrics(self, clues: list[str], lyrics: str) -> bool:
+    def _ai_verify_lyrics(
+        self,
+        clues: list[str],
+        lyrics: str,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         """Проверяет через Groq, встречается ли указанный фрагмент в полученном тексте песни."""
         if not self.client:
             return any(self._has_lyric_match(clue, lyrics) for clue in clues)
 
-        if not lyrics:
+        if not lyrics or deadline is not None and time.monotonic() >= deadline:
+            return False
+
+        timeout = LYRIC_AI_VERIFY_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
             return False
 
         response = chat_completion(self.client,
@@ -1743,6 +1916,7 @@ class LyricsService:
             temperature=0,
             max_completion_tokens=8,
             reasoning_effort="low",
+            timeout=timeout,
         )
         answer = (response.choices[0].message.content or "").strip().upper()
         return answer.startswith("ДА") or answer.startswith("YES")
@@ -1775,9 +1949,21 @@ class LyricsService:
         self,
         clues: list[str],
         candidates: list[tuple[int, dict[str, str], str]],
+        *,
+        deadline: float | None = None,
     ) -> set[int]:
         """Проверяет сомнительных кандидатов Genius одним компактным запросом к модели."""
-        if not self.client or not candidates:
+        if (
+            not self.client
+            or not candidates
+            or deadline is not None and time.monotonic() >= deadline
+        ):
+            return set()
+
+        timeout = LYRIC_AI_VERIFY_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
             return set()
 
         candidate_blocks = []
@@ -1816,6 +2002,7 @@ class LyricsService:
                 temperature=0,
                 max_completion_tokens=48,
                 reasoning_effort="low",
+                timeout=timeout,
             )
             answer = (response.choices[0].message.content or "").strip()
             if answer.upper() == "NONE":
@@ -1843,9 +2030,22 @@ class LyricsService:
         deadline: float | None = None,
     ) -> list[dict[str, str]]:
         """Принимает только кандидатов с совпадением фразы в тексте песни."""
+        dropped_candidates = max(0, len(candidates) - LYRIC_CANDIDATE_VERIFY_LIMIT)
+        if dropped_candidates:
+            logger.info(
+                "Genius lyric candidates limited | received=%s verifying=%s dropped=%s",
+                len(candidates),
+                LYRIC_CANDIDATE_VERIFY_LIMIT,
+                dropped_candidates,
+            )
+
         verified_scores: dict[int, int] = {}
         verified_lyrics: dict[int, str] = {}
         verified_clues: dict[int, list[str]] = {}
+        dropped_by_reason: dict[str, int] = {}
+
+        def record_drop(reason: str, count: int = 1) -> None:
+            dropped_by_reason[reason] = dropped_by_reason.get(reason, 0) + count
 
         for position, candidate in enumerate(
             candidates[:LYRIC_CANDIDATE_VERIFY_LIMIT],
@@ -1855,6 +2055,10 @@ class LyricsService:
                 (cancel_event is not None and cancel_event.is_set())
                 or (deadline is not None and time.monotonic() >= deadline)
             ):
+                remaining_candidates = min(
+                    len(candidates), LYRIC_CANDIDATE_VERIFY_LIMIT
+                ) - position + 1
+                record_drop("deadline_or_cancelled", remaining_candidates)
                 break
             try:
                 song = self._call_genius(
@@ -1866,6 +2070,7 @@ class LyricsService:
                 )
                 lyrics = getattr(song, "lyrics", "") if song else ""
                 if not lyrics:
+                    record_drop("lyrics_unavailable")
                     logger.debug(
                         "Genius candidate rejected: lyrics unavailable (%s — %s).",
                         candidate["artist"],
@@ -1882,6 +2087,7 @@ class LyricsService:
                     candidate_label,
                     flags=re.IGNORECASE,
                 ):
+                    record_drop("compilation_or_tracklist")
                     logger.debug(
                         "Genius candidate rejected: compilation/tracklist (%s — %s).",
                         candidate.get("artist", ""),
@@ -1902,24 +2108,35 @@ class LyricsService:
                     verified_scores[position] = matched_clues
                     verified_lyrics[position] = lyrics
                     verified_clues[position] = matched_clue_list
-                    if matched_clues >= len(clues):
+                    best_match_score = max(clue_scores.values(), default=0.0)
+                    if matched_clues >= len(clues) or (
+                        len(clues) <= 1
+                        and matched_clues >= 1
+                        and best_match_score >= 0.90
+                    ):
                         logger.debug(
-                            "Genius verification stopped early after a candidate matched all clues."
+                            "Genius verification stopped early after a strong lyric match."
                         )
                         break
                 else:
+                    record_drop("lyric_mismatch")
                     logger.debug(
                         "Genius candidate rejected: no phrase-level lyric match (%s — %s).",
                         candidate["artist"],
                         candidate["title"],
                     )
             except (requests.Timeout, requests.ConnectionError, TimeoutError) as exc:
+                remaining_candidates = min(
+                    len(candidates), LYRIC_CANDIDATE_VERIFY_LIMIT
+                ) - position + 1
+                record_drop("provider_timeout", remaining_candidates)
                 logger.warning(
                     "Genius candidate verification stopped after a timeout or connection failure (%s).",
                     type(exc).__name__,
                 )
                 break
             except Exception:
+                record_drop("provider_error")
                 logger.warning(
                     "Could not fetch lyrics for Genius candidate (%s — %s).",
                     candidate["artist"],
@@ -1946,7 +2163,33 @@ class LyricsService:
                 default=0.0,
             )
             verified_candidates.append(candidate)
+        if dropped_candidates:
+            dropped_by_reason["candidate_limit"] = dropped_candidates
+        logger.info(
+            "[MUSIC][LYRICS][VERIFY] received=%s verified=%s dropped_by_reason=%s",
+            len(candidates), len(verified_candidates), dropped_by_reason,
+        )
         return verified_candidates
+
+    @staticmethod
+    def _explicit_track_candidate_matches(
+        candidate: dict[str, str],
+        expected: dict[str, str],
+    ) -> bool:
+        """Keep explicit Artist - Title results matching either identity field."""
+        def comparable(value: object) -> str:
+            normalized = _normalise(str(value or ""))
+            normalized = " ".join(re.sub(r"[^\w\s]", " ", normalized).split())
+            return transliterate_words(normalized)
+
+        for field in ("artist", "title"):
+            wanted = comparable(expected.get(field))
+            actual = comparable(candidate.get(field))
+            if not wanted or not actual:
+                continue
+            if wanted == actual or SequenceMatcher(None, wanted, actual).ratio() >= 0.88:
+                return True
+        return False
 
     def _search_lyric_fragment(
         self,
@@ -2064,6 +2307,51 @@ class LyricsService:
             )
             return artist_name, []
 
+    def search_outcome(
+        self,
+        query: str,
+        context: str | None = None,
+        cancel_event: threading.Event | None = None,
+        force_lyric_search: bool = False,
+    ) -> ProviderOutcome:
+        """Return Genius candidates with an explicit provider status."""
+        self._provider_outcome_local.outcome = None
+        try:
+            result = self.search(
+                query,
+                context=context,
+                cancel_event=cancel_event,
+                force_lyric_search=force_lyric_search,
+            )
+        except Exception as exc:
+            logger.exception("[MUSIC][PROVIDER][SYSTEM_ERROR] provider=Genius")
+            return ProviderOutcome(
+                provider="Genius",
+                status=ProviderStatus.SYSTEM_ERROR,
+                error_type=type(exc).__name__,
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            status, error_type, retryable = ProviderStatus.CANCELLED, None, False
+        elif isinstance(result, dict):
+            status, error_type, retryable = ProviderStatus.SUCCESS, None, False
+        else:
+            recorded = getattr(self._provider_outcome_local, "outcome", None)
+            if recorded is not None:
+                status, error_type, retryable = recorded
+            elif not config.GENIUS_TOKEN:
+                status, error_type, retryable = (
+                    ProviderStatus.SYSTEM_ERROR, "MissingGeniusToken", False,
+                )
+            else:
+                status, error_type, retryable = ProviderStatus.NOT_FOUND, None, False
+        return ProviderOutcome(
+            provider="Genius",
+            status=status,
+            items=tuple(result.get("candidates", ())) if isinstance(result, dict) else (),
+            error_type=error_type,
+            retryable=retryable,
+        )
+
     def search(
         self,
         query: str,
@@ -2082,11 +2370,39 @@ class LyricsService:
         if cancel_event is not None and cancel_event.is_set():
             return None
 
+        explicit_track_match = re.fullmatch(
+            r"(.+?)\s+[-—–]\s+(.+)",
+            " ".join(str(query or "").split()),
+        )
+        explicit_track = None
+        if explicit_track_match and len(str(query).split()) <= 8:
+            artist, title = (part.strip() for part in explicit_track_match.groups())
+            if artist and title:
+                explicit_track = {"artist": artist, "title": title}
+
         cache_key = self._result_cache_key(query, context)
         if force_lyric_search:
             cache_key += "\\0lyric-fragment"
         cached_result = self._get_cached_result(cache_key)
         if cached_result is not None:
+            if explicit_track:
+                cached_candidates = [
+                    candidate for candidate in cached_result.get("candidates", [])
+                    if self._explicit_track_candidate_matches(
+                        candidate, explicit_track
+                    )
+                ]
+                if not cached_candidates:
+                    return None
+                cached_result["candidates"] = cached_candidates
+                cached_result.update(
+                    {
+                        "artist": cached_candidates[0]["artist"],
+                        "title": cached_candidates[0]["title"],
+                        "url": cached_candidates[0].get("url", ""),
+                        "is_artist_query": False,
+                    }
+                )
             logger.info("[MUSIC][LYRICS][CACHE_HIT] candidates=%s", len(cached_result.get("candidates", [])))
             return cached_result
 
@@ -2104,7 +2420,9 @@ class LyricsService:
         # и проверку кандидатов. Для активных HTTP-запросов сохраняется
         # таймаут шесть секунд; после общего срока новые запросы не начинаются.
         deadline = time.monotonic() + LYRICS_SEARCH_TIMEOUT_SECONDS
-        planned_queries = self._extract_lyric_queries(query)
+        planned_queries = (
+            [] if explicit_track else self._extract_lyric_queries(query)
+        )
         if (
             (cancel_event is not None and cancel_event.is_set())
             or time.monotonic() >= deadline
@@ -2152,11 +2470,11 @@ class LyricsService:
 
             title_candidates: list[dict[str, str]] = []
             matched_artist = None
-            lyric_queries = [] if artist_hint else planned_queries
+            lyric_queries = [] if artist_hint or explicit_track else planned_queries
 
             # Предыдущие пользовательские реплики сохраняют дополнительные
             # строчки, которые помогают отличить похожие песни.
-            if context:
+            if context and not explicit_track:
                 for line in context.splitlines():
                     role, separator, content = line.partition(":")
                     if separator and role.strip().lower() == "user":
@@ -2278,7 +2596,7 @@ class LyricsService:
             # для коротких запросов без контекста. Длинная фраза — это
             # почти наверняка фрагмент текста, и search_songs может вернуть
             # случайные совпадения по отдельным словам.
-            is_short_lookup = (
+            is_short_lookup = bool(explicit_track) or (
                 bool(artist_hint)
                 or (
                     not force_lyric_search
@@ -2287,12 +2605,15 @@ class LyricsService:
                 )
             )
             should_search_artist_catalog = bool(
-                artist_hint
-                or context_artist_hint
-                or (
-                    not force_lyric_search
-                    and len(clean_query.split()) <= 2
-                    and not context
+                not explicit_track
+                and (
+                    artist_hint
+                    or context_artist_hint
+                    or (
+                        not force_lyric_search
+                        and len(clean_query.split()) <= 2
+                        and not context
+                    )
                 )
             )
 
@@ -2309,6 +2630,13 @@ class LyricsService:
                         return None
                     if song_response:
                         title_candidates.extend(self._collect_hits(song_response))
+                    if explicit_track:
+                        title_candidates = [
+                            candidate for candidate in title_candidates
+                            if self._explicit_track_candidate_matches(
+                                candidate, explicit_track
+                            )
+                        ]
                 except Exception:
                     logger.debug(
                         "Genius title search не сработал: %s",
@@ -2359,7 +2687,7 @@ class LyricsService:
             if not is_short_lookup and candidates:
                 candidates = self._verify_lyric_candidates(
                     genius,
-                    candidates[:LYRIC_CANDIDATE_VERIFY_LIMIT],
+                    candidates,
                     lyric_queries[-LYRIC_SEARCH_CLUE_LIMIT:],
                     cancel_event=cancel_event,
                     deadline=deadline,
@@ -2404,7 +2732,7 @@ class LyricsService:
                         if extra_hits:
                             verified_extra = self._verify_lyric_candidates(
                                 genius,
-                                extra_hits[:LYRIC_CANDIDATE_VERIFY_LIMIT],
+                                extra_hits,
                                 lyric_queries[-LYRIC_SEARCH_CLUE_LIMIT:],
                                 cancel_event=cancel_event,
                                 deadline=deadline,
@@ -2458,7 +2786,11 @@ class LyricsService:
             self._store_cached_result(cache_key, result)
             return result
 
-        except Exception:
+        except Exception as exc:
+            if getattr(self._provider_outcome_local, "outcome", None) is None:
+                self._provider_outcome_local.outcome = (
+                    ProviderStatus.SYSTEM_ERROR, type(exc).__name__, False,
+                )
             logger.exception(
                 "Не удалось выполнить поиск через Genius: %s",
                 query,

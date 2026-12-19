@@ -12,6 +12,7 @@ from groq import Groq
 from groq.types.chat import ChatCompletionMessageParam
 
 import config
+from core.task_supervisor import TaskSupervisor
 from prompts.base import BASE_PERSONALITY, RUNTIME_CAPABILITIES
 from prompts.examples import STYLE_EXAMPLES, EXAMPLES_INSTRUCTION
 from prompts.roles import ROLE_PROMPTS
@@ -56,7 +57,9 @@ class AIService:
         self,
         client: Groq,
         history_repository: HistoryRepository,
+        task_supervisor: TaskSupervisor | None = None,
     ):
+        self._task_supervisor = task_supervisor or TaskSupervisor()
         self.client = client
         self.history = history_repository
         self.history_compactor = HistoryCompactor(client, history_repository)
@@ -495,7 +498,8 @@ class AIService:
             self._history_compactions_in_flight.add(scope_key)
 
         try:
-            future = self._history_compaction_executor.submit(
+            future = self._task_supervisor.submit(
+                self._history_compaction_executor,
                 self.history_compactor.compact_if_needed,
                 chat_id,
                 actor_id,

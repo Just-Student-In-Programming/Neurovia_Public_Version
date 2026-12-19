@@ -51,3 +51,33 @@ def test_layer_does_not_import_forbidden_module(
     ]
 
     assert not violations, f"{reason} Нарушения: {', '.join(violations)}"
+
+
+@pytest.mark.parametrize(
+    ("package", "forbidden_modules"),
+    [
+        (
+            "music/domain",
+            {"telebot", "sqlite3", "requests", "urllib", "yt_dlp"},
+        ),
+        (
+            "music/presentation",
+            {"sqlite3", "requests", "urllib", "yt_dlp"},
+        ),
+    ],
+)
+def test_music_package_respects_dependency_boundaries(
+    package: str,
+    forbidden_modules: set[str],
+):
+    """Keep domain pure and Telegram presentation free of infrastructure access."""
+    package_dir = PROJECT_ROOT / package
+    source_files = sorted(package_dir.rglob("*.py"))
+    violations = []
+    for source_file in source_files:
+        forbidden = _imported_modules(source_file) & forbidden_modules
+        if forbidden:
+            violations.append(
+                f"{source_file.relative_to(PROJECT_ROOT)} imports {sorted(forbidden)}"
+            )
+    assert not violations, "; ".join(violations)

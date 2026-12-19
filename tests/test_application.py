@@ -1050,3 +1050,52 @@ def test_pending_update_notification_restores_reply_keyboard_only_for_private_ch
     assert type(keyboard_calls[1][1]).__name__ == "ReplyKeyboardRemove"
     assert bot.sent_message_kwargs[0]["reply_markup"] is keyboard_calls[0][1]
     assert bot.sent_message_kwargs[1]["reply_markup"] is keyboard_calls[1][1]
+
+
+def test_application_waits_for_supervised_futures_before_closing_services(application):
+    app, _bot, service, _groq = application
+    events = []
+
+    class Supervisor:
+        remaining = application_module.BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECONDS
+
+        def begin_shutdown(self, timeout):
+            events.append(("begin", timeout))
+
+        def wait_for_shutdown(self):
+            events.append(("wait", None))
+            return True
+
+    original_shutdown = service.shutdown
+
+    def shutdown_service():
+        events.append(("service", None))
+        original_shutdown()
+
+    service.shutdown = shutdown_service
+    app.task_supervisor = Supervisor()
+
+    app.start()
+
+    assert events[0] == ("begin", application_module.BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECONDS)
+    assert [event[0] for event in events].index("wait") < [event[0] for event in events].index("service")
+    assert service.shutdown_calls == 1
+
+
+def test_application_keeps_dependencies_open_when_supervised_work_does_not_stop(application):
+    app, _bot, service, groq = application
+
+    class StuckSupervisor:
+        remaining = 0.0
+
+        def begin_shutdown(self, _timeout):
+            pass
+
+        def wait_for_shutdown(self):
+            return False
+
+    app.task_supervisor = StuckSupervisor()
+    app.start()
+
+    assert service.shutdown_calls == 0
+    assert groq.close_calls == 0

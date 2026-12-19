@@ -674,6 +674,7 @@ def register_admin_handlers(
 
     pending_unblocks = {}
     pending_unblocks_lock = threading.Lock()
+    max_pending_unblocks = 128
 
     def unblock_list_page(page=0, *, message=None, call=None):
         actor = getattr(message, "from_user", None) if message is not None else getattr(call, "from_user", None)
@@ -705,7 +706,17 @@ def register_admin_handlers(
             for pending_token, pending in list(pending_unblocks.items()):
                 if now > pending[2]:
                     pending_unblocks.pop(pending_token, None)
-            pending_unblocks[token] = (target_user_id, call.from_user.id, now + 10)
+            at_capacity = len(pending_unblocks) >= max_pending_unblocks
+            if not at_capacity:
+                pending_unblocks[token] = (target_user_id, call.from_user.id, now + 10)
+        if at_capacity:
+            safe_answer_callback_query(
+                bot,
+                call.id,
+                "Слишком много ожидающих подтверждений. Повтори попытку позже.",
+                show_alert=True,
+            )
+            return
         name = " ".join(part for part in (summary.get("first_name"), summary.get("last_name")) if part) or "Нет ника"
         username = "@" + summary["username"] if summary.get("username") else "Нет username"
         text = (

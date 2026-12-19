@@ -247,7 +247,8 @@ class MusicTaskQueue:
                     if task is None:
                         self._condition.wait(timeout=0.25 if self._queue else None)
 
-            if getattr(task.session, "cancel_event", None) is not None and task.session.cancel_event.is_set():
+            cancel_event = getattr(task.session, "cancel_event", None)
+            if cancel_event is not None and cancel_event.is_set():
                 self._finish_dispatch(task, acquired=False, start_worker=False)
                 continue
 
@@ -259,7 +260,10 @@ class MusicTaskQueue:
             if not acquired:
                 with self._condition:
                     self._dispatching.pop(task.owner_id, None)
-                    if not self._shutdown and not task.session.cancel_event.is_set():
+                    if (
+                        not self._shutdown
+                        and (cancel_event is None or not cancel_event.is_set())
+                    ):
                         self._queue.append(task)
                     else:
                         self._pending_owners.discard(task.owner_id)
@@ -281,12 +285,13 @@ class MusicTaskQueue:
     ) -> None:
         """Atomically move a dispatched task to a worker or release its reserved slot."""
         release_reserved_slot = acquired
+        cancel_event = getattr(task.session, "cancel_event", None)
         with self._condition:
             self._dispatching.pop(task.owner_id, None)
             if (
                 not start_worker
                 or self._shutdown
-                or task.session.cancel_event.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
             ):
                 self._pending_owners.discard(task.owner_id)
             else:
@@ -318,12 +323,13 @@ class MusicTaskQueue:
         """Run the task inside its captured context and release all owner and worker resources."""
         try:
             # Cancellation may race with the dispatcher's final state check.
-            # Recheck in the worker before exposing the task to its callback.
-            if task.session.cancel_event.is_set():
+            # Older/custom session implementations may not expose an event.
+            cancel_event = getattr(task.session, "cancel_event", None)
+            if cancel_event is not None and cancel_event.is_set():
                 return
             if task.on_start is not None:
                 task.on_start()
-            if not task.session.cancel_event.is_set():
+            if cancel_event is None or not cancel_event.is_set():
                 task.context.run(task.target)
         except Exception:
             logger.exception("Unhandled error in music worker %s.", task.name)

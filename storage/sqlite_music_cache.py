@@ -19,6 +19,9 @@ logger = logging.getLogger("music.cache")
 
 _TRACK_FIELDS = (
     "track_id",
+    "uploader",
+    "is_flat",
+    "raw_metadata",
     "matched_song",
     "title",
     "artist",
@@ -39,6 +42,7 @@ _TRACK_FIELDS = (
     "artist_match_score",
     "originality_score",
     "ranking_score",
+    "popularity_score",
     "official_channel_signal",
     "id", "provider", "source_url",
     "trackName", "artistName", "albumName", "instrumental",
@@ -95,7 +99,7 @@ class SQLiteMusicCache:
             schema_version = connection.execute(
                 "PRAGMA user_version"
             ).fetchone()[0]
-            if schema_version > 2:
+            if schema_version > 3:
                 raise RuntimeError(
                     f"Unsupported music cache schema version: {schema_version}"
                 )
@@ -182,6 +186,15 @@ class SQLiteMusicCache:
                 ON artist_popular_cache(created_at)
                 """
             )
+            if schema_version < 3:
+                # Remove malformed legacy Genius metadata once during migration.
+                connection.execute(
+                    """
+                    DELETE FROM music_track_metadata
+                    WHERE title = 'Без названия' AND artist = ''
+                    """
+                )
+                connection.execute("PRAGMA user_version=3")
             connection.commit()
         finally:
             connection.close()
@@ -200,6 +213,12 @@ class SQLiteMusicCache:
             value = track[field]
             if value is None or isinstance(value, (str, int, float, bool)):
                 safe[field] = value
+            elif field == "raw_metadata" and isinstance(value, dict):
+                safe[field] = {
+                    str(key): item
+                    for key, item in value.items()
+                    if isinstance(item, (str, int, float, bool, type(None)))
+                }
             else:
                 safe[field] = str(value)[:500]
         return safe
@@ -233,7 +252,8 @@ class SQLiteMusicCache:
                 expires_at, payload, size = cached
                 if expires_at > now:
                     self._memory.move_to_end(key)
-                    return json.loads(payload)
+                    decoded = json.loads(payload)
+                    return decoded if isinstance(decoded, list) and all(isinstance(item, dict) for item in decoded) else None
                 self._memory.pop(key, None)
                 self._memory_size -= size
 
@@ -248,14 +268,13 @@ class SQLiteMusicCache:
                 return None
             payload, expires_at = row
             if expires_at <= now:
-                connection.execute(
-                    "DELETE FROM music_search_cache WHERE cache_key = ?",
-                    (key,),
-                )
-                connection.commit()
+                return None
+            decoded = json.loads(payload)
+            if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
+                logger.debug("Ignoring malformed music search cache payload.")
                 return None
             self._remember(key, payload, expires_at)
-            return json.loads(payload)
+            return decoded
         except (sqlite3.Error, ValueError, TypeError):
             logger.warning("Music disk cache read failed; performing a fresh search.", exc_info=True)
             return None
@@ -301,7 +320,6 @@ class SQLiteMusicCache:
         try:
             with self._write_lock:
                 connection = self._connect()
-                self._prune(connection, now)
                 query_hash = hashlib.sha256(
                     _normalize_query(query).encode("utf-8")
                 ).hexdigest()
@@ -324,7 +342,6 @@ class SQLiteMusicCache:
                     ),
                 )
                 self._upsert_tracks(connection, safe_results, now)
-                self._prune(connection, now)
                 connection.commit()
         except sqlite3.Error:
             logger.warning("Music disk cache write failed; RAM cache remains available.", exc_info=True)
@@ -373,10 +390,12 @@ class SQLiteMusicCache:
     ) -> None:
         for item in results:
             provider = str(item.get("source") or "unknown")
-            if provider == "LRCLIB":
+            if provider.upper() in {"LRCLIB", "GENIUS"}:
                 continue
             track_id = str(item.get("track_id") or "")
             url = str(item.get("url") or "")
+            if not url and not track_id:
+                continue
             identity = track_id or url
             if not identity:
                 continue
@@ -393,9 +412,9 @@ class SQLiteMusicCache:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(track_key) DO UPDATE SET
                     title=excluded.title,
-                    artist=excluded.artist,
+                    artist=COALESCE(NULLIF(excluded.artist, ''), music_track_metadata.artist),
                     url=excluded.url,
-                    duration=excluded.duration,
+                    duration=COALESCE(excluded.duration, music_track_metadata.duration),
                     channel=COALESCE(excluded.channel, music_track_metadata.channel),
                     channel_id=COALESCE(excluded.channel_id, music_track_metadata.channel_id),
                     view_count=COALESCE(excluded.view_count, music_track_metadata.view_count),
@@ -413,7 +432,7 @@ class SQLiteMusicCache:
                     provider,
                     track_id or None,
                     str(item.get("title") or "Без названия")[:500],
-                    str(item.get("artist") or "")[:300],
+                    (str(item.get("artist") or "").strip()[:300] or None),
                     url[:2000],
                     item.get("duration"),
                     item.get("channel"),
@@ -462,11 +481,6 @@ class SQLiteMusicCache:
             if row is None:
                 return None
             if time.time() - row[-1] > max_age_seconds:
-                connection.execute(
-                    "DELETE FROM music_track_metadata WHERE track_key = ?",
-                    (track_key,),
-                )
-                connection.commit()
                 return None
             fields = (
                 "title", "artist", "url", "duration", "channel", "channel_id",
@@ -489,6 +503,10 @@ class SQLiteMusicCache:
         connection.execute(
             "DELETE FROM music_track_metadata WHERE updated_at <= ?",
             (now - 7 * 24 * 60 * 60,),
+        )
+        connection.execute(
+            "DELETE FROM artist_popular_cache WHERE expires_at <= ?",
+            (now,),
         )
         track_count = connection.execute(
             "SELECT COUNT(*) FROM music_track_metadata"
@@ -547,6 +565,26 @@ class SQLiteMusicCache:
             if not deleted:
                 break
 
+    def maintenance(self) -> bool:
+        """Удаляет просроченные записи и ограничивает размер дискового кэша вне hot path."""
+        connection = None
+        try:
+            with self._write_lock:
+                connection = self._connect()
+                self._prune(connection, time.time())
+                connection.commit()
+            logger.info("[MUSIC][CACHE][MAINTENANCE] completed")
+            return True
+        except sqlite3.Error:
+            logger.error(
+                "[MUSIC][CACHE][MAINTENANCE] failed; cache remains available",
+                exc_info=True,
+            )
+            return False
+        finally:
+            if connection is not None:
+                connection.close()
+
     def get_artist_popular(
         self,
         artist: str,
@@ -573,11 +611,6 @@ class SQLiteMusicCache:
                 return None
             cached_artist, tracks_json, expires_at = row
             if expires_at <= now:
-                connection.execute(
-                    "DELETE FROM artist_popular_cache WHERE normalized_artist = ?",
-                    (normalized,),
-                )
-                connection.commit()
                 return None
             tracks = json.loads(tracks_json)
             if not isinstance(tracks, list):
@@ -657,10 +690,6 @@ class SQLiteMusicCache:
                     ),
                 )
                 connection.execute(
-                    "DELETE FROM artist_popular_cache WHERE expires_at <= ?",
-                    (now,),
-                )
-                connection.execute(
                     """
                     DELETE FROM artist_popular_cache
                     WHERE normalized_artist IN (
@@ -694,6 +723,28 @@ class SQLiteMusicCache:
                 connection.commit()
         except sqlite3.Error:
             logger.warning("Artist Top-10 cache cleanup failed.", exc_info=True)
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def delete_lyrics_record(self, track_id: str | int) -> None:
+        """Delete one LRCLIB/Genius lyric record from RAM and SQLite search cache."""
+        identity = str(track_id or "").strip()
+        if not identity:
+            return
+        key = self._key("lrclib_lyrics", identity, 1)
+        with self._lock:
+            previous = self._memory.pop(key, None)
+            if previous is not None:
+                self._memory_size -= previous[2]
+        connection = None
+        try:
+            with self._write_lock:
+                connection = self._connect()
+                connection.execute("DELETE FROM music_search_cache WHERE cache_key = ?", (key,))
+                connection.commit()
+        except sqlite3.Error:
+            logger.warning("Lyrics cache invalidation failed.", exc_info=True)
         finally:
             if connection is not None:
                 connection.close()

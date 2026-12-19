@@ -12,6 +12,7 @@ from groq import Groq
 from core.bot import configure_bot_commands
 from core.lifecycle_client import LifecycleClient
 from core.maintenance import set_maintenance_mode
+from core.task_supervisor import TaskSupervisor
 from core.telegram_identity import initialize_bot_identity
 from core.telegram_connection import (
     _TelegramPollingConnectionMonitor as _TelegramPollingConnectionMonitor,
@@ -27,6 +28,8 @@ console_logger = logging.getLogger("neurovia.console")
 POLLING_ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"]
 # Учитываем 180-секундный лимит yt-dlp и время на постобработку и отправку файла.
 MUSIC_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 210.0
+# Leaves a bounded tail for provider/AI futures after the music queue has drained.
+BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECONDS = 240.0
 PENDING_UPDATE_MAX_AGE_SECONDS = 12 * 60 * 60
 PENDING_UPDATE_MAX_PAGES = 100
 PENDING_UPDATE_PAGE_SIZE = 100
@@ -56,6 +59,8 @@ class Application:
         user_repository=None,
         daily_report_service=None,
         pending_activity_report_service=None,
+        maintenance_worker=None,
+        task_supervisor: TaskSupervisor | None = None,
     ):
         self.bot = bot
         self.groq_client = groq_client
@@ -66,6 +71,8 @@ class Application:
         self.user_repository = user_repository
         self.daily_report_service = daily_report_service
         self.pending_activity_report_service = pending_activity_report_service
+        self.maintenance_worker = maintenance_worker
+        self.task_supervisor = task_supervisor or TaskSupervisor()
         self.cancel_music_search = cancel_music_search
         self.terminal_console = terminal_console
 
@@ -631,6 +638,8 @@ class Application:
         try:
             # Workers are part of the protected startup lifecycle: if a later
             # component fails to start, already-started workers are stopped in finally.
+            if self.maintenance_worker is not None:
+                self.maintenance_worker.start()
             if self.daily_report_service is not None:
                 self.daily_report_service.start()
             if self.pending_activity_report_service is not None:
@@ -706,6 +715,19 @@ class Application:
                     self._shutdown_event.wait(5)
 
         finally:
+            # One deadline covers executor futures across MusicService and AIService.
+            # The services keep ownership of their executors and provider limits.
+            self.task_supervisor.begin_shutdown(
+                BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECONDS
+            )
+            maintenance_worker_stopped = True
+            if self.maintenance_worker is not None:
+                result = self._shutdown_component(
+                    "Periodic maintenance worker",
+                    self.maintenance_worker.stop,
+                )
+                maintenance_worker_stopped = result is not False
+
             report_workers_stopped = True
             if self.pending_activity_report_service is not None:
                 result = self._shutdown_component(
@@ -756,10 +778,21 @@ class Application:
                     "Музыкальные задачи и Top-10 workers",
                     lambda: self.cancel_music_search(
                         shutdown=True,
-                        wait_timeout=MUSIC_WORKER_SHUTDOWN_TIMEOUT_SECONDS,
+                        wait_timeout=min(
+                            MUSIC_WORKER_SHUTDOWN_TIMEOUT_SECONDS,
+                            self.task_supervisor.remaining,
+                        ),
                     ),
                 )
                 music_workers_stopped = shutdown_result is not False
+
+            supervisor_result = self._shutdown_component(
+                "Background task supervisor",
+                self.task_supervisor.wait_for_shutdown,
+            )
+            music_workers_stopped = (
+                music_workers_stopped and supervisor_result is not False
+            )
 
             if not telegram_workers_stopped or not music_workers_stopped:
                 logger.critical(
@@ -773,6 +806,7 @@ class Application:
                 telegram_workers_stopped
                 and music_workers_stopped
                 and report_workers_stopped
+                and maintenance_worker_stopped
             )
 
             if dependencies_stopped and self.ai_service is not None:

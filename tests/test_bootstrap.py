@@ -34,7 +34,7 @@ def test_bootstrap_scrubs_lifecycle_credentials_before_external_program_checks(
         bootstrap, "HistoryRepository"
     ), patch.object(bootstrap, "LyricsService"), patch.object(
         bootstrap, "MusicService"
-    ), patch.object(
+    ) as music_service_class, patch.object(
         bootstrap, "DailyReportService"
     ) as daily_report_class, patch.object(
         bootstrap, "PendingActivityReportService"
@@ -61,6 +61,11 @@ def test_bootstrap_scrubs_lifecycle_credentials_before_external_program_checks(
         application_class.call_args.kwargs["pending_activity_report_service"]
         is pending_activity_report_class.return_value
     )
+
+    # Both executor-owning services and Application share one shutdown gate.
+    supervisor = application_class.call_args.kwargs["task_supervisor"]
+    assert music_service_class.call_args.kwargs["task_supervisor"] is supervisor
+    assert ai_service_class.call_args.kwargs["task_supervisor"] is supervisor
 
 
 def test_create_application_removes_stale_media_temp_files(tmp_path, monkeypatch):

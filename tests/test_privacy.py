@@ -77,3 +77,41 @@ def test_redacts_windows_user_profile_paths():
     assert "[USER_PATH_REDACTED]" in rendered
     assert "pid=5972" in rendered
     assert "status=healthy" in rendered
+
+
+def test_redacts_telegram_send_message_query_payloads():
+    token = "123456789:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM"
+    rendered = sanitize_sensitive_text(
+        "Max retries exceeded with url: "
+        f"/bot{token}/sendMessage?chat_id=123&text=private+message"
+        "&reply_markup=%7B%22keyboard%22%3A%5B%5D%7D"
+    )
+
+    assert token not in rendered
+    assert "private+message" not in rendered
+    assert "chat_id=[REDACTED]" in rendered
+    assert "text=[REDACTED]" in rendered
+    assert "reply_markup=[REDACTED]" in rendered
+    assert "/bot***:REDACTED/sendMessage?" in rendered
+
+
+def test_strips_provider_ansi_colors_without_removing_plain_text():
+    rendered = sanitize_sensitive_text(
+        "\x1b[0;31mERROR:\x1b[0m SoundCloud timeout"
+    )
+
+    assert rendered == "ERROR: SoundCloud timeout"
+    assert "\x1b" not in rendered
+
+
+def test_redacts_telegram_payload_parameters_but_preserves_safe_polling_controls():
+    rendered = sanitize_sensitive_text(
+        "https://api.telegram.org/bot123456789:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM/"
+        "sendMessage?chat_id=123456&text=private+message&reply_markup=%7B%7D&offset=10"
+    )
+
+    assert "private+message" not in rendered
+    assert "123456" not in rendered
+    assert "%7B%7D" not in rendered
+    assert "offset=10" in rendered
+

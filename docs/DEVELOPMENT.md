@@ -1,7 +1,7 @@
 # Руководство разработчика Neurovia
 
 > Назначение: техническая карта проекта, инженерные контракты и порядок безопасного изменения кодовой базы.
-> Рабочая ветка: `work/runtime-consistency`.
+> Ветка и remote выбираются владельцем репозитория; инструкции не закрепляют конкретный remote или имя ветки.
 > Обязательные правила взаимодействия AI-разработчика находятся в [AGENTS.md](../AGENTS.md).
 
 ## 1. Технологический стек
@@ -13,7 +13,7 @@
 - Pillow, psutil, requests, FFmpeg/FFprobe
 - pytest и Ruff
 
-Зависимости приложения находятся в `requirements.txt`, инструменты разработки — в `requirements-dev.txt`.
+Зависимости приложения находятся в `requirements.txt`, инструменты разработки — в `requirements-dev.txt`. `pyproject.toml` содержит настройки инструментов, но не дублирует зависимости приложения. Lock-файла в репозитории нет; `yt-dlp[default]` намеренно не закреплён по версии, чтобы установка получала актуальные исправления экстракторов.
 
 ## 2. Карта проекта
 
@@ -24,6 +24,7 @@
 | `control_manager.py` | Отдельный Telegram-процесс управления основным ботом |
 | `handlers/` | Telegram-команды, кнопки, маршрутизация и доставка ответов |
 | `services/` | Бизнес-логика, музыкальные источники, ИИ и внешние интеграции |
+| `music/` | Новая модульная музыкальная подсистема: domain, application, ports, infrastructure и presentation |
 | `storage/` | SQLite, репозитории, соединения и кэш |
 | `security/` | Рейт-лимиты, модерация и защитные контуры |
 | `presentation/` | Форматирование и безопасная доставка Telegram-сообщений |
@@ -32,6 +33,37 @@
 | `docs/` | Пользовательская, эксплуатационная и архитектурная документация |
 
 Это карта ответственности, а не исчерпывающий перечень модулей. Перед изменениями проверяй фактическую структуру и импорты.
+
+## 2.1. Новая музыкальная архитектура
+
+Музыкальная подсистема поэтапно переносится в отдельный пакет `music/`.
+Целевая схема, статусы результатов провайдеров, порядок миграции и обязательные
+инварианты описаны в [MUSIC_ARCHITECTURE.md](MUSIC_ARCHITECTURE.md) и
+[ADR 0006](adr/0006-modular-music-subsystem.md).
+
+На время миграции старые `handlers/`, `services/` и `storage/` остаются
+активными. Первые move-only компоненты Telegram lyrics UI и модель поисковой
+сессии находятся в `music/presentation/telegram/`; чистые identity helpers —
+в `music/domain/identity.py`. `handlers/music_handlers.py` пока реэкспортирует
+эти символы для совместимости. Временные экспорты перечислены в
+[реестре deprecation](DEPRECATIONS.md) с removal gates и датами пересмотра. Новые use case подключаются к runtime только после регрессионных
+проверок соответствующего сценария. Не создавать параллельную бизнес-логику
+в legacy-классах.
+
+Новый доменный контракт `music.domain.results.ProviderOutcome` различает
+`ok`, `partial`, `empty`, `timeout`, `rate_limited`, `error` и `cancelled`.
+Только `empty` означает подтверждённое отсутствие результата; сбой провайдера
+не должен попадать в negative cache. `SearchDeadline` задаёт монотонный бюджет
+стадии и ограничивает дочерние дедлайны каждого провайдера.
+
+`AudioDiscovery` запускает YouTube и SoundCloud независимо через адаптеры.
+Per-provider deadline строго короче общего бюджета стадии. Результаты
+завершившегося провайдера сохраняются даже при таймауте другого; агрегат
+помечается `partial`, если выдача есть, но хотя бы один источник деградировал.
+Для одного или слабо подтверждённого lyric-кандидата `MusicService` параллельно
+выполняет поиск по исходному запросу и объединяет оба результата в общем
+бюджете стадии. Метаданные кандидата очищаются от cookies, headers, tokens и
+служебных данных извлечения до передачи в Domain.
 
 ## 3. Границы слоёв
 
@@ -45,6 +77,7 @@
 Расширяй существующие компоненты. Не создавай параллельные обработчики, сервисы, источники состояния или конфигурационные механизмы без обоснованной необходимости.
 
 ## 4. Потоки и фоновые задачи
+
 
 TeleBot работает в многопоточном режиме; размер пула задаётся `TELEGRAM_NUM_THREADS`. Музыкальные задачи используют отдельную ограниченную очередь.
 
@@ -60,6 +93,9 @@ TeleBot работает в многопоточном режиме; разме�
 
 Python-потоки нельзя безопасно принудительно остановить. Длительные задачи должны использовать предусмотренные механизмы отмены и таймауты.
 
+`core/task_supervisor.py` владеет учётом `Future`-задач, которые создают `MusicService` и `AIService`. Он не заменяет executors и не меняет их worker limits, provider semaphores, rate limiters или `MusicTaskQueue`. При завершении приложения Supervisor атомарно закрывает admission для новых executor-задач, отменяет ожидающие `Future` и ожидает уже запущенные задачи в рамках общего monotonic deadline. Если работа не завершилась, `Application` не закрывает сервисы и клиентов, которыми эти задачи могут пользоваться. Отмена `Future` не останавливает выполняющийся Python-поток.
+
+
 ## 5. SQLite и кэш
 
 Основные базы:
@@ -72,6 +108,7 @@ Python-потоки нельзя безопасно принудительно �
 - Используй общую фабрику соединений `storage/sqlite_connection.py`.
 - Каждая операция владеет своим соединением; не разделяй connection между произвольными потоками.
 - Учитывай WAL, busy timeout, блокировки и короткие транзакции.
+- Не запускай полную очистку музыкального кэша в пользовательском запросе: `SQLiteMusicCache.maintenance()` выполняет удаление истёкших записей и ограничение дискового объёма вне hot path. Периодический запуск должен принадлежать общему lifecycle supervisor, а не отдельному daemon-потоку хранилища. В текущей реализации `Application` запускает `PeriodicMaintenanceWorker` с интервалом 15 минут; worker останавливается до закрытия `MusicService`. Если callback не завершился в пределах shutdown timeout, зависимые ресурсы не закрываются.
 - Не держи транзакцию во время сетевого запроса или длительной обработки.
 - Для атомарной проверки с записью используй подходящий режим транзакции; резервирование квот требует атомарности.
 - Не удаляй SQLite и WAL-файлы при работающих потребителях.
@@ -79,7 +116,7 @@ Python-потоки нельзя безопасно принудительно �
 
 ## 6. Внешние сервисы и квоты
 
-Внешний источник может быть недоступен, вернуть пустой результат, ограничить частоту или изменить формат ответа. Сбой Genius, LRCLIB, YouTube, SoundCloud, VK, Shazam, YouTube Music или Groq не должен без необходимости ронять хендлер или весь процесс.
+Внешний источник может быть недоступен, вернуть пустой результат, ограничить частоту или изменить формат ответа. Сбой Genius, LRCLIB, YouTube, SoundCloud, Shazam, YouTube Music или Groq не должен без необходимости ронять хендлер или весь процесс.
 
 При интеграции:
 
@@ -123,6 +160,7 @@ Silent Chat блокирует входящие сообщения и обычн
 Не записывай в логи:
 
 - Telegram-токены и API-ключи;
+- query-параметры Telegram Bot API (`text`, `reply_markup` и аналогичные payload-поля);
 - секреты IPC;
 - полные пользовательские сообщения и ответы без необходимости;
 - содержимое файлов и медиа;
@@ -135,7 +173,7 @@ Silent Chat блокирует входящие сообщения и обычн
 Создай окружение и установи зависимости:
 
 ```powershell
-python -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
@@ -146,11 +184,16 @@ python -m pytest -q
 ruff check .
 ```
 
+Музыкальные тесты находятся в `tests/music/` и сгруппированы по слоям:
+`application/`, `domain/`, `handlers/`, `infrastructure/`, `presentation/`,
+`services/` и `storage/`. Набор покрывает исходы провайдеров, дедлайны,
+частичный успех, legacy-адаптеры, Telegram-сценарии, кэш и границы импортов.
+
 Для целевого набора:
 
 ```powershell
-python -m pytest tests/test_example.py -q
-ruff check handlers/example.py services/example.py
+python -m pytest tests/music/handlers/test_music_request_guard.py -q
+ruff check handlers/music_handlers.py services/music_service.py
 ```
 
 Перед коммитом:
@@ -207,18 +250,14 @@ ruff check handlers/example.py services/example.py
 
 ## 11. GitHub и ветка
 
-- Целевая ветка — `work/runtime-consistency`; не создавай ветки без прямого указания.
+- Перед операциями с Git проверь текущую ветку и remote; используй только ветку и remote, согласованные владельцем репозитория.
 - Перед редактированием получи актуальное содержимое файла и проверь его текущую версию.
 - Проверь связанные вызовы и тесты до изменения публичных интерфейсов.
 - Отправляй согласованные изменения непосредственно в целевую ветку, если подключение GitHub предоставляет необходимые права.
 - Не утверждай, что файл изменён или коммит создан, пока GitHub не подтвердил операцию.
 - После изменений проверь diff/результат коммита и сообщи SHA, затронутые файлы и фактически выполненные проверки.
 
-Команда для обновления локальной копии:
-
-```powershell
-git pull --ff-only origin work/runtime-consistency
-```
+Не предполагай, что `origin` или имя ветки указывают на нужный приватный репозиторий. Перед обновлением явно проверь remote и целевую ветку.
 
 ## 12. Документация и конфигурация
 
@@ -227,3 +266,40 @@ git pull --ff-only origin work/runtime-consistency
 - Изменились инженерные правила, слои или эксплуатационные контракты — обнови это руководство и при необходимости [AGENTS.md](../AGENTS.md).
 - Существенное архитектурное решение фиксируй в [ADR](adr/README.md).
 - Не дублируй одну и ту же подробную информацию в нескольких документах: каждый документ должен иметь одну основную ответственность.
+
+
+## Музыкальный поиск: контракты фаз
+
+- `RawTrackCandidate` описывает результат провайдера до скоринга. `uploader` — издатель/канал, а не автоматически исполнитель; `is_flat` отмечает облегчённые метаданные.
+- Сырые результаты прямого аудиопоиска кэшируются отдельно от ранжированных результатов с префиксом `audio_raw:v2`. При чтении скоринг выполняется заново.
+- Не отбрасывай кандидатов по версии, популярности, длительности или отсутствующему исполнителю на уровне сбора. Такие признаки оцениваются после объединения источников.
+- Фаза A параллельно опрашивает YouTube/SoundCloud в общем окне до 10 секунд; если есть варианты нормализации, до 2 секунд резервируется на одну recovery-стадию. Поиск по кандидатам текста имеет общий дедлайн 10 секунд.
+- Отмена Future не гарантирует остановку уже работающего сетевого вызова; поздние результаты не должны попадать в завершённую пользовательскую сессию.
+
+- Фаза B уточняет метаданные не более чем у трёх неоднозначных кандидатов; запросы ограничены коротким дедлайном и кооперативной отменой. Сырые данные для кэша не мутируются.
+
+- Для прямого и lyric-led аудиопоиска нельзя отменять второй провайдер только потому, что первый уже набрал `max_results`; оба получают оставшееся общее окно до дедлайна.
+- Кэш extractor yt-dlp для SoundCloud хранится отдельно в `storage/cache/yt-dlp`: он нужен, в частности, для повторного использования публичного `client_id` при временной недоступности главной страницы SoundCloud. Cookies и пользовательские credentials туда не передаются.
+
+
+### Music candidate search (Stage 1)
+
+Genius candidates may omit artist metadata and are still searched by title. Provider results pass through one identity verdict: confirmed, uncertain (metadata missing), or rejected (explicit contradiction). Generic source labels such as `YouTube`, `SoundCloud`, and `VK` are not artist evidence, including in the final short-title gate. A requested artist explicitly present in the full video title can confirm identity when provider artist metadata is absent. Mixed-script/leet text must be normalized before transliteration on both sides of title and artist comparisons. Uncertain candidates can be enriched; short titles remain withheld until artist identity is supported.
+
+Candidate provider work is admitted through an instance-scoped six-slot semaphore. The first wave searches the three highest-ranked Genius candidates across YouTube and SoundCloud; later candidates and mixed-script recovery are submitted only when a slot is actually available. Duration is a soft ranking signal only when both values are finite positive numeric seconds; missing or invalid values are neutral.
+
+
+### Provider outcome contract
+
+`services/provider_outcome.py` defines `ProviderOutcome` and `ProviderStatus`
+(`success`, `not_found`, `transient_error`, `cancelled`, `system_error`).
+Audio provider calls in `MusicService` are adapted at the worker boundary; legacy
+list-returning methods remain available. `LyricsService.search_outcome()` exposes the
+same typed contract for Genius without changing the existing `search()` return type.
+A transient provider failure must not be treated as a valid empty search or cached as a
+negative result. In lyric-led handlers, both an explicit empty candidate list and
+a missing result value are no-match outcomes for the audio phase; neither triggers a
+blind retry of the raw lyric phrase. Direct-search fallback is allowed only when the
+original input independently identifies one of the resolved artist/title candidates.
+Identity confirmation also requires strong artist evidence; partial fuzzy overlap is
+not sufficient to accept a contradictory artist.
